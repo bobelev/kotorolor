@@ -33,9 +33,18 @@ kotorolor import            # reads ~/.bash_history
 | Ctrl+R | Open the picker. Text already on the line becomes the query. |
 | Ctrl+R in the picker | Cycle the mode: dir, global, here. The prompt shows which. |
 | Up, Down, Ctrl+P, Ctrl+N, Shift+Tab, Tab | Move the selection. |
-| Ctrl+U, Ctrl+W, Backspace | Clear the query, delete its last word, delete its last character. |
+| Left, Right, Ctrl+B, Ctrl+F, Home, End, Ctrl+A, Ctrl+E | Move the cursor in the query. |
+| Alt+B, Alt+F, Ctrl+Left, Ctrl+Right | Move by word (letters and digits). |
+| Backspace, Ctrl+H, Delete, Ctrl+D | Delete the character before or under the cursor. Ctrl+D on an empty query does nothing. |
+| Alt+Backspace, Alt+D | Delete the word before or after the cursor (letters and digits). |
+| Ctrl+W | Delete back to the last blank, as bash does. |
+| Ctrl+K, Ctrl+U | Delete to the end or to the start of the query. |
+| Ctrl+C | Clear the query. On an empty query, leave. |
 | Enter | Put the command on the line (you still press Enter to run it). |
-| Esc, Ctrl+C, Ctrl+G | Leave the line as it was. |
+| Esc, Ctrl+G | Leave the line as it was. |
+
+The Alt keys need your terminal to send Option or Alt as Escape (Terminal.app: "Use Option as
+Meta key", iTerm2: "Esc+").
 
 Each row shows the command, then the age and directory of its latest run, dim. The directory
 column is a third of the row (16 to 60 columns). A longer path shrinks its leading

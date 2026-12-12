@@ -1,3 +1,4 @@
+pub mod editor;
 pub mod import;
 pub mod init;
 pub mod item;

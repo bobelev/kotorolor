@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
+use crate::editor::{Edit, LineEditor};
 use crate::item::{self, AGE_WIDTH};
 use crate::rank::{Folded, Params, Ranked, Scope, fold, rank_folded};
 use crate::record::Record;
@@ -30,7 +31,9 @@ pub struct Picker<'a> {
     /// Fixed at open: ages and recency stay put while the picker is up.
     now: i64,
     params: Params,
-    query: String,
+    query: LineEditor,
+    /// First column of the query that shows, when it is wider than the area.
+    query_scroll: usize,
     folds: HashMap<Scope, Folded<'a>>,
     ranked: Vec<Ranked<'a>>,
     sel: usize,
@@ -54,7 +57,8 @@ impl<'a> Picker<'a> {
             home,
             now,
             params,
-            query,
+            query: LineEditor::new(query),
+            query_scroll: 0,
             folds: HashMap::new(),
             ranked: Vec::new(),
             sel: 0,
@@ -77,7 +81,7 @@ impl<'a> Picker<'a> {
             .folds
             .entry(scope)
             .or_insert_with(|| fold(records, cwd, scope));
-        self.ranked = rank_folded(folded, &self.query, &self.params, self.now);
+        self.ranked = rank_folded(folded, self.query.as_str(), &self.params, self.now);
         self.sel = 0;
         self.top = 0;
         self.dirty = false;
@@ -85,9 +89,18 @@ impl<'a> Picker<'a> {
 
     pub fn key(&mut self, k: KeyEvent) -> Flow<'a> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
         match k.code {
             KeyCode::Esc => return Flow::Abort,
-            KeyCode::Char('c' | 'g') if ctrl => return Flow::Abort,
+            KeyCode::Char('g') if ctrl => return Flow::Abort,
+            // Like a shell prompt: the first Ctrl+C drops what you typed, the next one leaves.
+            KeyCode::Char('c') if ctrl => {
+                if self.query.is_empty() {
+                    return Flow::Abort;
+                }
+                self.query.clear();
+                self.dirty = true;
+            }
             KeyCode::Enter => {
                 self.sync();
                 return self
@@ -99,29 +112,21 @@ impl<'a> Picker<'a> {
                 self.params.mode = self.params.mode.next();
                 self.dirty = true;
             }
-            KeyCode::Char('w') if ctrl => {
-                let keep = self
-                    .query
-                    .trim_end()
-                    .trim_end_matches(|c: char| !c.is_whitespace())
-                    .len();
-                self.query.truncate(keep);
-                self.dirty = true;
-            }
-            KeyCode::Char('u') if ctrl => {
-                self.query.clear();
-                self.dirty = true;
-            }
-            KeyCode::Backspace => self.dirty |= self.query.pop().is_some(),
             KeyCode::Up | KeyCode::BackTab => self.step(-1),
             KeyCode::Char('p') if ctrl => self.step(-1),
             KeyCode::Down | KeyCode::Tab => self.step(1),
             KeyCode::Char('n') if ctrl => self.step(1),
-            KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => {
-                self.query.push(c);
-                self.dirty = true;
+            code => {
+                if let Some(edit) = edit_for(code, ctrl, alt) {
+                    self.dirty |= self.query.apply(edit);
+                } else if let KeyCode::Char(c) = code
+                    && !ctrl
+                    && !alt
+                {
+                    self.query.insert(c);
+                    self.dirty = true;
+                }
             }
-            _ => {}
         }
         Flow::Go
     }
@@ -145,7 +150,8 @@ impl<'a> Picker<'a> {
         }
 
         let prompt = format!("{}> ", self.params.mode.name());
-        let (q, qw) = clip(&self.query, usable.saturating_sub(prompt.len()));
+        let avail = usable.saturating_sub(prompt.len());
+        let (q, query_col) = query_view(&self.query, &mut self.query_scroll, avail);
         let mut out = vec![format!("\x1b[1;34m{prompt}{RESET}{q}")];
         out.push(format!("{DIM}  {}{RESET}", self.ranked.len()));
         for i in 0..rows {
@@ -157,7 +163,7 @@ impl<'a> Picker<'a> {
             );
         }
         out.truncate(h);
-        (out, prompt.len() + qw)
+        (out, prompt.len() + query_col)
     }
 
     /// One result: marker, command (left), age and dir (right, dim). Exactly `usable`
@@ -182,6 +188,91 @@ impl<'a> Picker<'a> {
     }
 }
 
+/// The edit a key makes to the query, readline style. None for keys that are not edits.
+fn edit_for(code: KeyCode, ctrl: bool, alt: bool) -> Option<Edit> {
+    use KeyCode::{Backspace, Char, Delete, End, Home, Left, Right};
+    Some(match (code, ctrl, alt) {
+        (Char('a'), true, false) | (Home, _, _) => Edit::Home,
+        (Char('e'), true, false) | (End, _, _) => Edit::End,
+        (Char('b'), true, false) | (Left, false, false) => Edit::Left,
+        (Char('f'), true, false) | (Right, false, false) => Edit::Right,
+        // Option+Left and Ctrl+Left, the word moves on macOS and in most terminals.
+        (Char('b'), false, true) | (Left, true, _) | (Left, _, true) => Edit::WordLeft,
+        (Char('f'), false, true) | (Right, true, _) | (Right, _, true) => Edit::WordRight,
+        (Backspace, false, false) | (Char('h'), true, false) => Edit::Backspace,
+        // Option+Backspace sends ESC DEL, which crossterm reads as Backspace with ALT.
+        (Backspace, _, true) => Edit::KillWordBack,
+        (Char('w'), true, false) => Edit::KillBlankWordBack,
+        (Delete, false, false) | (Char('d'), true, false) => Edit::Delete,
+        (Char('d'), false, true) => Edit::KillWordForward,
+        (Char('k'), true, false) => Edit::KillToEnd,
+        (Char('u'), true, false) => Edit::KillToStart,
+        _ => return None,
+    })
+}
+
+/// A control character or newline as it shows: ↵ for a newline, a space for the rest, so
+/// text can never move the cursor or restyle the screen.
+fn shown(c: char) -> char {
+    match c {
+        '\n' => '↵',
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
+fn cell_width(c: char) -> usize {
+    shown(c).width().unwrap_or(0)
+}
+
+/// What shows of the query in `avail` columns, and the column of the cursor inside them.
+/// `scroll` is the first column shown. It moves only when the cursor would leave the view,
+/// so the text holds still while you move inside it.
+fn query_view(q: &LineEditor, scroll: &mut usize, avail: usize) -> (String, usize) {
+    if avail == 0 {
+        return (String::new(), 0);
+    }
+    let mut cells = Vec::new(); // (shown char, first column, width)
+    let mut col = 0;
+    let mut cursor_col = 0;
+    for (i, c) in q.as_str().char_indices() {
+        if i == q.cursor() {
+            cursor_col = col;
+        }
+        cells.push((shown(c), col, cell_width(c)));
+        col += cell_width(c);
+    }
+    if q.cursor() == q.as_str().len() {
+        cursor_col = col;
+    }
+    // The cursor sits on a cell, or on the blank after the text: at least one column.
+    let need = cells
+        .iter()
+        .find(|&&(_, start, _)| start == cursor_col)
+        .map_or(1, |&(_, _, w)| w.max(1));
+    // The blank cell after the text always counts, so leaving the end does not shift the text.
+    *scroll = (*scroll).min((col + 1).max(cursor_col + need).saturating_sub(avail));
+    if cursor_col < *scroll {
+        *scroll = cursor_col;
+    } else if cursor_col + need > *scroll + avail {
+        *scroll = cursor_col + need - avail;
+    }
+    let (mut out, mut at) = (String::new(), *scroll);
+    for (c, start, w) in cells {
+        if start < *scroll {
+            continue;
+        }
+        if start + w > *scroll + avail {
+            break;
+        }
+        // A wide char cut by the left edge leaves its column blank.
+        out.extend(std::iter::repeat_n(' ', start - at));
+        out.push(c);
+        at = start + w;
+    }
+    (out, cursor_col - *scroll)
+}
+
 /// Widths of the command and, if there is room, the directory column in a row `usable` columns
 /// wide. The row is the pointer (2), the command, a space, then the meta. The directory takes
 /// a third of the row, but the command keeps at least 12 columns, or the meta goes.
@@ -198,27 +289,21 @@ fn columns(usable: usize) -> (usize, Option<usize>) {
 /// (ESC, tab, CR) as spaces so a command can never move the cursor or restyle the screen.
 /// Returns the text and its width. A cut ends in …
 fn clip(s: &str, w: usize) -> (String, usize) {
-    let shown = |c: char| match c {
-        '\n' => '↵',
-        c if c.is_control() => ' ',
-        c => c,
-    };
-    let width = |c: char| c.width().unwrap_or(0);
     // shortcut: width is per char, so ZWJ emoji sequences and some combining marks are off
     // by a column or two. Worst case is a ragged right edge, not a wrapped row.
-    let total: usize = s.chars().map(|c| width(shown(c))).sum();
+    let total: usize = s.chars().map(cell_width).sum();
     let (budget, cut) = if total <= w {
         (w, false)
     } else {
         (w.saturating_sub(1), true)
     };
     let (mut out, mut used) = (String::new(), 0);
-    for c in s.chars().map(shown) {
-        if used + width(c) > budget {
+    for c in s.chars() {
+        if used + cell_width(c) > budget {
             break;
         }
-        out.push(c);
-        used += width(c);
+        out.push(shown(c));
+        used += cell_width(c);
     }
     if cut && w > 0 {
         out.push('…');
@@ -332,23 +417,175 @@ mod tests {
         );
     }
 
-    /// Bug caught: Esc, Ctrl+C or Ctrl+G does not abort, or Enter on an empty list
-    /// "accepts" something.
+    /// Bug caught: Esc or Ctrl+G does not abort, or Enter on an empty list "accepts"
+    /// something.
     #[test]
-    fn abort_keys_abort_and_enter_on_no_match_aborts() {
+    fn esc_and_ctrl_g_abort_and_enter_on_no_match_aborts() {
         let records = vec![Record {
             ts: NOW,
             cwd: "/a",
             cmd: "ls",
         }];
-        for k in [KeyEvent::from(KeyCode::Esc), ctrl('c'), ctrl('g')] {
+        for k in [KeyEvent::from(KeyCode::Esc), ctrl('g')] {
             assert!(matches!(
-                picker(records.clone(), "/a", "").key(k),
+                picker(records.clone(), "/a", "zz").key(k),
                 Flow::Abort
             ));
         }
         let mut p = picker(records, "/a", "zzzz");
         assert_eq!(top(&mut p), None);
+    }
+
+    /// Bug caught: Ctrl+C leaves at once and throws away what you typed (or never leaves):
+    /// the first press must clear a query, the next one aborts, and an empty query aborts
+    /// at the first.
+    #[test]
+    fn ctrl_c_clears_a_query_first_and_aborts_on_an_empty_one() {
+        let records = vec![Record {
+            ts: NOW,
+            cwd: "/a",
+            cmd: "ls",
+        }];
+        let mut p = picker(records.clone(), "/a", "ls");
+        assert!(matches!(p.key(ctrl('c')), Flow::Go));
+        assert_eq!(p.query.as_str(), "");
+        p.sync();
+        assert_eq!(
+            p.ranked.len(),
+            1,
+            "the cleared query lists everything again"
+        );
+        assert!(matches!(p.key(ctrl('c')), Flow::Abort));
+        assert!(matches!(
+            picker(records, "/a", "").key(ctrl('c')),
+            Flow::Abort
+        ));
+    }
+
+    /// Bug caught: a key edits at the end of the line instead of at the cursor, or one of
+    /// the readline keys is not bound (or is bound to the wrong edit). Alt keys arrive from
+    /// a terminal as ESC + key, which crossterm reports with the ALT modifier.
+    #[test]
+    fn keys_edit_the_query_at_the_cursor_like_readline() {
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let plain = |code| KeyEvent::from(code);
+        let cases: Vec<(&str, Vec<KeyEvent>, &str)> = vec![
+            (
+                "Left inserts before the cursor",
+                vec![plain(KeyCode::Left), key('X')],
+                "abXc",
+            ),
+            (
+                "Ctrl-B and Ctrl-F",
+                vec![ctrl('b'), ctrl('b'), ctrl('f'), key('X')],
+                "abXc",
+            ),
+            (
+                "Ctrl-A and Home",
+                vec![ctrl('a'), key('X'), plain(KeyCode::Home), key('Y')],
+                "YXabc",
+            ),
+            (
+                "Ctrl-E and End",
+                vec![
+                    ctrl('a'),
+                    ctrl('e'),
+                    key('X'),
+                    plain(KeyCode::Home),
+                    plain(KeyCode::End),
+                    key('Y'),
+                ],
+                "abcXY",
+            ),
+            (
+                "Delete and Ctrl-D delete under the cursor",
+                vec![ctrl('a'), plain(KeyCode::Delete), ctrl('d')],
+                "c",
+            ),
+            (
+                "Backspace",
+                vec![plain(KeyCode::Left), plain(KeyCode::Backspace)],
+                "ac",
+            ),
+            ("Ctrl-H is Backspace", vec![ctrl('h')], "ab"),
+            (
+                "Ctrl-K kills to the end",
+                vec![ctrl('a'), plain(KeyCode::Right), ctrl('k')],
+                "a",
+            ),
+            (
+                "Ctrl-U kills to the start",
+                vec![plain(KeyCode::Left), ctrl('u')],
+                "c",
+            ),
+            (
+                "Alt-Backspace kills a word",
+                vec![alt(KeyCode::Backspace)],
+                "",
+            ),
+            (
+                "Alt-B then Alt-F",
+                vec![alt(KeyCode::Char('b')), alt(KeyCode::Char('f')), key('X')],
+                "abcX",
+            ),
+            (
+                "Alt-D kills forward",
+                vec![ctrl('a'), alt(KeyCode::Char('d'))],
+                "",
+            ),
+            (
+                "Ctrl-Left and Alt-Left move by word",
+                vec![
+                    KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+                    key('X'),
+                ],
+                "Xabc",
+            ),
+            ("Ctrl-D at the end does nothing", vec![ctrl('d')], "abc"),
+            ("Alt-x is not text", vec![alt(KeyCode::Char('x'))], "abc"),
+        ];
+        for (name, keys, want) in cases {
+            let mut p = picker(vec![], "/a", "abc");
+            for k in keys {
+                assert!(matches!(p.key(k), Flow::Go), "{name}");
+            }
+            assert_eq!(p.query.as_str(), want, "{name}");
+        }
+        // Ctrl-D on an empty query is not "end of input": it must not abort.
+        let mut empty = picker(vec![], "/a", "");
+        assert!(matches!(empty.key(ctrl('d')), Flow::Go));
+    }
+
+    /// Bug caught: the terminal cursor is drawn at the char count, not the display column
+    /// (wide characters), or it leaves the area when the query is wider than the area, or the
+    /// text jumps around while the cursor moves inside it.
+    #[test]
+    fn the_cursor_is_drawn_at_its_display_column_and_stays_in_view() {
+        let prompt = "dir> ".len();
+        let mut p = picker(vec![], "/a", "日本語");
+        assert_eq!(p.lines(5, 40).1, prompt + 6);
+        p.key(KeyEvent::from(KeyCode::Left));
+        assert_eq!(p.lines(5, 40).1, prompt + 4, "before the last wide char");
+
+        // 100 columns of query in a 20 column area (prompt 5, usable 19, 14 for the query).
+        let mut p = picker(vec![], "/a", &"abcdefghij".repeat(10));
+        let (lines, col) = p.lines(5, 20);
+        assert_eq!(col, prompt + 13, "cursor on the last query column");
+        assert!(lines[0].ends_with("ghij"), "the end shows: {:?}", lines[0]);
+        for _ in 0..5 {
+            p.key(KeyEvent::from(KeyCode::Left));
+        }
+        let (lines, col) = p.lines(5, 20);
+        assert_eq!(
+            col,
+            prompt + 8,
+            "the text holds still while the cursor moves inside it"
+        );
+        assert!(lines[0].ends_with("ghij"));
+        p.key(ctrl('a'));
+        let (lines, col) = p.lines(5, 20);
+        assert_eq!(col, prompt, "Home scrolls back to the start");
+        assert!(lines[0].contains("abcdefghijabc"), "{:?}", lines[0]);
     }
 
     /// Bug caught: the selection runs off either end of the list (underflow on Up at the
@@ -389,12 +626,12 @@ mod tests {
     fn ctrl_w_deletes_the_last_word_only() {
         let mut p = picker(vec![], "/a", "git  status ");
         p.key(ctrl('w'));
-        assert_eq!(p.query, "git  ");
+        assert_eq!(p.query.as_str(), "git  ");
         p.key(ctrl('w'));
-        assert_eq!(p.query, "");
+        assert_eq!(p.query.as_str(), "");
         p.key(ctrl('w'));
         press(&mut p, KeyCode::Backspace);
-        assert_eq!(p.query, "");
+        assert_eq!(p.query.as_str(), "");
     }
 
     /// Bug caught: a row wider than the terminal wraps and tears the inline area, or a raw

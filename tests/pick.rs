@@ -240,7 +240,8 @@ fn navigation_and_editing_keys() {
     const UP: &str = "\x1b[A";
     const STRIPES: &str = "zebra --stripes";
     const OTHER: &str = "zebra --other";
-    let cases: [(&str, &[&str], &str); 11] = [
+    const LEFT: &str = "\x1b[D";
+    let cases: Vec<(&str, &[&str], &str)> = vec![
         ("Down", &["zebra", DOWN], OTHER),
         ("Ctrl-N", &["zebra", "\x0e"], OTHER),
         ("Tab", &["zebra", "\t"], OTHER),
@@ -264,6 +265,49 @@ fn navigation_and_editing_keys() {
             STRIPES,
         ),
         ("Backspace", &["zebraX", "\x7f"], STRIPES),
+        // Alt keys reach us as ESC + key in one write. Alt-Backspace is ESC DEL: one char
+        // would leave "alpha zebr", which matches nothing.
+        (
+            "Alt-Backspace deletes a word",
+            &["alpha zebra", "\x1b\x7f"],
+            "echo alpha",
+        ),
+        (
+            "Left inserts at the cursor",
+            &["zbra", LEFT, LEFT, LEFT, "e"],
+            STRIPES,
+        ),
+        ("Home and Delete", &["xzebra", "\x1b[H", "\x1b[3~"], STRIPES),
+        (
+            "Ctrl-A, Alt-F, Ctrl-K",
+            &["zebra junk", "\x01", "\x1bf", "\x0b"],
+            STRIPES,
+        ),
+        (
+            "Alt-B then Ctrl-U",
+            &["junk zebra", "\x1bb", "\x15"],
+            STRIPES,
+        ),
+        (
+            "Ctrl-A then Alt-D",
+            &["junk zebra", "\x01", "\x1bd"],
+            STRIPES,
+        ),
+        (
+            "Ctrl-D deletes under the cursor",
+            &["zebrax", LEFT, "\x04"],
+            STRIPES,
+        ),
+        (
+            "Ctrl-D on an empty query is not an abort",
+            &["\x04", "zebra"],
+            STRIPES,
+        ),
+        (
+            "Ctrl-C clears the query and stays",
+            &["zebra", "\x03", "alpha"],
+            "echo alpha",
+        ),
     ];
     for (name, keys, want) in cases {
         let done = session(keys, "/w/a");
@@ -272,13 +316,15 @@ fn navigation_and_editing_keys() {
     }
 }
 
-/// Bug caught: Esc, Ctrl-C or Ctrl-G leaves the terminal raw, exits 0 (the widget would
-/// paste an empty command) or prints something. Enter with nothing matching must abort too.
+/// Bug caught: Esc, Ctrl-C (on an empty query) or Ctrl-G leaves the terminal raw, exits 0 (the
+/// widget would paste an empty command) or prints something. Enter with nothing matching
+/// must abort too, and a second Ctrl-C after clearing the query must leave.
 #[test]
 fn abort_keys_and_enter_on_no_match_exit_1_with_no_output_and_a_restored_terminal() {
     for (name, keys) in [
         ("Esc", vec!["zebra", "\x1b"]),
-        ("Ctrl-C", vec!["zebra", "\x03"]),
+        ("Ctrl-C on an empty query", vec!["\x03"]),
+        ("Ctrl-C twice", vec!["zebra", "\x03", "\x03"]),
         ("Ctrl-G", vec!["zebra", "\x07"]),
         ("Enter, no match", vec!["qqqqzzzz", "\r"]),
     ] {
@@ -417,6 +463,26 @@ fn a_signal_restores_the_terminal_before_the_picker_dies() {
         assert_eq!(done.rc, 128 + signo, "{name}: exit status");
         assert_terminal_back(&done);
     }
+}
+
+/// Bug caught: the terminal cursor sits at the char count instead of the display column, so
+/// editing a query with wide characters looks off by the width of each one.
+#[test]
+fn the_terminal_cursor_follows_the_text_cursor_in_display_columns() {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a", "--query", "日本語"], 24, 80, 0);
+    r.frame();
+    r.key("\x1b[D");
+    let mut term = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+    );
+    term.process(&r.seen);
+    // "dir> " is 5 columns, then two wide characters before the cursor.
+    assert_eq!(term.screen().cursor_position(), (0, 9));
+    r.send("\x1b");
+    r.finish();
 }
 
 /// Bug caught: a first run, before any command was recorded, errors out instead of showing
