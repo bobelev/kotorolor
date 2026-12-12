@@ -6,6 +6,9 @@ use std::process::{Command, Output};
 
 use kotorolor::record::{self, Record, encode};
 
+mod common;
+use common::stored;
+
 fn import(source: &Path, file: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kotorolor"))
         .args([
@@ -17,14 +20,6 @@ fn import(source: &Path, file: &Path) -> Output {
         .env_remove("KOTOROLOR_FILE")
         .output()
         .unwrap()
-}
-
-fn stored(file: &Path) -> Vec<(i64, String, String)> {
-    let bytes = std::fs::read(file).unwrap();
-    record::parse(&bytes)
-        .iter()
-        .map(|r| (r.ts, r.cwd.to_owned(), r.cmd.to_owned()))
-        .collect()
 }
 
 fn setup(history: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {

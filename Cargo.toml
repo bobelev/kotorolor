@@ -9,6 +9,7 @@ clap = { version = "4", features = ["derive", "env"] }
 neo_frizbee = { version = "0.13.3", default-features = false, features = ["std", "match_end_col"] }
 
 [dev-dependencies]
+rexpect = "0.7"
 tempfile = "3"
 
 [profile.release]

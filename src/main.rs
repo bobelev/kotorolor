@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use kotorolor::import::{self, ImportArgs};
+use kotorolor::init::{self, InitArgs};
 use kotorolor::record;
 use kotorolor::search::{self, SearchArgs};
 
@@ -21,6 +22,8 @@ struct Cli {
 enum Command {
     /// Rank the history for a directory and a query
     Search(SearchArgs),
+    /// Print the shell integration. Put eval "$(kotorolor init bash)" at the end of ~/.bash_profile
+    Init(InitArgs),
     /// Copy a bash history file into the kotorolor history (safe to rerun)
     Import(ImportArgs),
 }
@@ -33,6 +36,13 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
     match cli.command {
         Command::Search(args) => {
             search::run(&args, &file, &mut BufWriter::new(io::stdout().lock()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Init(args) => {
+            print!(
+                "{}",
+                init::render(args.shell, &file, &std::env::current_exe()?)
+            );
             Ok(ExitCode::SUCCESS)
         }
         Command::Import(args) => {
