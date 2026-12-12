@@ -85,13 +85,36 @@ impl Run {
     /// Starts the picker after `filler` lines of shell output and a prompt, in a `rows` x
     /// `cols` terminal.
     fn start(dir: &Path, args: &[&str], rows: u16, cols: u16, filler: usize) -> Run {
+        Run::launch(dir, args, rows, cols, filler, false)
+    }
+
+    /// Like `start`, but the picker runs as a background job of the wrapper, which writes its
+    /// pid to a file next to the history directory and reports how it died. The test sends the signal. (The job gets the terminal
+    /// back as stdin: a picker with no tty on stdin cannot poll /dev/tty on macOS.)
+    fn start_background(dir: &Path, args: &[&str], rows: u16, cols: u16, filler: usize) -> Run {
+        Run::launch(dir, args, rows, cols, filler, true)
+    }
+
+    fn launch(
+        dir: &Path,
+        args: &[&str],
+        rows: u16,
+        cols: u16,
+        filler: usize,
+        background: bool,
+    ) -> Run {
+        let run = if background {
+            r#"exec 3<&0; "$@" <&3 & pid=$!; echo $pid > "$KTR_PID"; wait $pid 2>/dev/null; rc=$?; out="""#
+        } else {
+            r#"out=$("$@"); rc=$?"#
+        };
         let script = format!(
             r#"stty rows {rows} cols {cols}
             same() {{ stty -a | sed -E 's/ -?pendin//g'; }}
             before=$(same)
             i=0; while [ $i -lt {filler} ]; do echo "filler $i"; i=$((i+1)); done
             printf 'PROMPT$ '
-            out=$("$@"); rc=$?
+            {run}
             [ "$(same)" = "$before" ] && same=1 || same=0
             printf 'RC=%s SAME=%s HEX=%s\n' "$rc" "$same" "$(printf %s "$out" | od -An -v -tx1 | tr -d ' \n')""#
         );
@@ -100,6 +123,7 @@ impl Run {
             .arg(dir)
             .args(args)
             .env("TERM", "xterm-256color")
+            .env("KTR_PID", dir.with_file_name("pid"))
             .env("HOME", "/home/test")
             .env_remove("KOTOROLOR_MODE")
             .env_remove("KOTOROLOR_W_DIR")
@@ -330,26 +354,20 @@ fn no_row_wraps_in_a_narrow_terminal_or_with_wide_characters() {
     }
 }
 
-/// Bug caught: the picker leaves raw mode on, the cursor hidden, rows of its list on the
-/// screen, or the shell output above it scrolled or eaten. Started on the last row of a
-/// full screen, so the area has to scroll the screen to make room.
-#[test]
-fn the_terminal_is_restored_and_the_area_wiped_at_the_bottom_of_a_full_screen() {
-    let (rows, cols, filler) = (24u16, 80u16, 23);
-    let (_tmp, dir) = history();
-    let mut r = Run::start(&dir, &["--cwd", "/w/a"], rows, cols, filler);
-    r.frame();
-    r.key("zebra");
-    r.send("\x1b");
-    let done = r.finish();
+/// A 24x80 screen with the prompt on its last row: the picker's 10 row area had to scroll the
+/// screen by 9. What must be left: the last 14 filler lines above the area, nothing in
+/// it, the cursor on its top row and shown, and stty as before.
+const ROWS: u16 = 24;
+const COLS: u16 = 80;
+const FILLER: usize = 23;
+
+fn assert_terminal_back(done: &Done) {
     assert!(done.restored, "stty -a differs after the picker");
     let term = done.screen();
     let screen = term.screen();
-    // 45% of 24 rows is a 10 row area, so the screen scrolled by 9. The 14 rows above the
-    // area are the last 14 filler lines, untouched.
-    let area_top = rows - 10;
-    let shown: Vec<String> = screen.rows(0, cols).collect();
-    let above: Vec<String> = (filler - area_top as usize..filler)
+    let area_top = ROWS - 10;
+    let shown: Vec<String> = screen.rows(0, COLS).collect();
+    let above: Vec<String> = (FILLER - area_top as usize..FILLER)
         .map(|i| format!("filler {i}"))
         .collect();
     assert_eq!(shown[..area_top as usize], above[..]);
@@ -360,6 +378,45 @@ fn the_terminal_is_restored_and_the_area_wiped_at_the_bottom_of_a_full_screen() 
     );
     assert_eq!(screen.cursor_position(), (area_top, 0));
     assert!(!screen.hide_cursor(), "cursor left hidden");
+}
+
+/// Bug caught: the picker leaves raw mode on, the cursor hidden, rows of its list on the
+/// screen, or the shell output above it scrolled or eaten. Started on the last row of a
+/// full screen, so the area has to scroll the screen to make room.
+#[test]
+fn the_terminal_is_restored_and_the_area_wiped_at_the_bottom_of_a_full_screen() {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a"], ROWS, COLS, FILLER);
+    r.frame();
+    r.key("zebra");
+    r.send("\x1b");
+    assert_terminal_back(&r.finish());
+}
+
+/// Bug caught: a kill, a closing window or `kill -INT` ends the picker with the terminal
+/// still raw, the cursor hidden and its list on the screen. The process must still die by
+/// the signal, so the shell sees 128 + n.
+#[test]
+fn a_signal_restores_the_terminal_before_the_picker_dies() {
+    for (name, flag, signo) in [
+        ("SIGTERM", "-TERM", 15),
+        ("SIGHUP", "-HUP", 1),
+        ("SIGINT", "-INT", 2),
+    ] {
+        let (_tmp, dir) = history();
+        let mut r = Run::start_background(&dir, &["--cwd", "/w/a"], ROWS, COLS, FILLER);
+        r.frame();
+        r.key("zebra");
+        let pid = std::fs::read_to_string(dir.with_file_name("pid")).unwrap();
+        let sent = Command::new("kill")
+            .args([flag, pid.trim()])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{name}: kill failed");
+        let done = r.finish();
+        assert_eq!(done.rc, 128 + signo, "{name}: exit status");
+        assert_terminal_back(&done);
+    }
 }
 
 /// Bug caught: a first run, before any command was recorded, errors out instead of showing

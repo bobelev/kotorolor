@@ -257,6 +257,7 @@ dependencies = [
  "crossterm",
  "neo_frizbee",
  "rexpect",
+ "signal-hook",
  "tempfile",
  "unicode-width",
  "vt100",

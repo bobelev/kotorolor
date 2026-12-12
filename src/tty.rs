@@ -16,6 +16,9 @@ use crossterm::terminal::{
     BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, disable_raw_mode,
     enable_raw_mode, size,
 };
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 
 /// The terminal we draw to, from raw mode on until `restore` takes it. Some means the
 /// terminal is ours and needs giving back. The lock keeps a frame whole: a restore never
@@ -45,6 +48,26 @@ pub fn restore() {
     let _ = disable_raw_mode();
 }
 
+/// Gives the terminal back when kill, a closing window or `kill -INT` ends us. (Ctrl+C at
+/// the keyboard is a key in raw mode, not a signal.) A signal handler cannot do this: it
+/// may only call async-signal-safe functions, and crossterm's raw mode lock and our frame
+/// lock are not. So a thread waits for the signal, restores, then dies by the signal's
+/// default action, which keeps the exit status honest (128 + n to the shell).
+///
+/// Armed before raw mode starts, so no signal can find the terminal raw and unguarded. The
+/// signal waits in the thread's pipe until `restore` can take the lock.
+fn restore_on_signals() -> io::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGHUP, SIGINT])?;
+    std::thread::spawn(move || {
+        if let Some(sig) = signals.forever().next() {
+            restore();
+            let _ = emulate_default_handler(sig);
+            std::process::exit(128 + sig);
+        }
+    });
+    Ok(())
+}
+
 /// fzf --height=45%: at least 5 rows (prompt, count, 3 results) unless the screen is smaller.
 fn area_height(rows: u16) -> usize {
     (rows as usize * 45 / 100).max(5).min(rows as usize).max(2)
@@ -68,8 +91,13 @@ impl Tty {
             restore();
             default_hook(info);
         }));
-        enable_raw_mode()?;
-        *live() = Some(tty);
+        restore_on_signals()?;
+        {
+            // Under the lock, so a signal's restore waits until the terminal is ours.
+            let mut terminal = live();
+            enable_raw_mode()?;
+            *terminal = Some(tty);
+        }
         let mut tty = Tty { height: 0 };
         let (_, rows) = size()?;
         tty.height = area_height(rows);
