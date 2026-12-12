@@ -214,8 +214,10 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 ## Develop
 
 ```sh
-cargo clippy --all-targets -- -D warnings
-cargo test
+just lint    # cargo fmt --check and clippy --all-targets -D warnings
+just test    # every test
+just cccc    # functions over the complexity limits in cccc.toml (needs cccc 1.10.0)
+just         # the other recipes
 ```
 
 The shell and widget tests drive real bash in a pty. The picker tests run the real binary in

@@ -1,0 +1,3 @@
+max-cognitive = 40
+max-cyclomatic = 40
+exclude = ["target/**"]
