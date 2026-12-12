@@ -5,25 +5,14 @@
 //! fork form that bash older than 5.3 uses (KOTOROLOR_NO_FUNSUB). Remote hosts run the
 //! second one.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rexpect::session::{PtySession, spawn_command};
-use tempfile::TempDir;
+use rexpect::session::spawn_command;
 
 mod common;
-use common::stored;
-
-const BIN: &str = env!("CARGO_BIN_EXE_kotorolor");
-const PROMPT: &str = "READY> ";
-
-fn bash() -> Command {
-    let mut cmd = Command::new("bash");
-    cmd.env_remove("KOTOROLOR_NO_FUNSUB")
-        .env_remove("KOTOROLOR_FILE");
-    cmd
-}
+use common::{BIN, Opts, PROMPT, Pty, bash, both, has_funsub, quit, stored};
 
 // ---------------------------------------------------------------- concurrency
 
@@ -78,102 +67,6 @@ fn eight_shells_appending_at_once_keep_every_record_whole() {
 }
 
 // ----------------------------------------------------------------------- pty
-
-#[derive(Default)]
-struct Opts<'a> {
-    /// rc lines that run before the integration loads (a prompt tool, HISTCONTROL).
-    before: &'a str,
-    /// rc lines that run after it.
-    after: &'a str,
-    hist_control: Option<&'a str>,
-    fork: bool,
-}
-
-struct Pty {
-    p: PtySession,
-    home: TempDir,
-    file: PathBuf,
-}
-
-impl Pty {
-    fn start(o: &Opts) -> Pty {
-        let home = tempfile::tempdir().unwrap();
-        let file = home.path().join("history");
-        let rc = home.path().join("rc");
-        std::fs::write(
-            &rc,
-            format!(
-                "PS1='{PROMPT}'\nHISTFILE=\"$HOME/bash_history\"\nHISTCONTROL={}\n{}\neval \"$(\"$KTR_BIN\" init bash)\"\n{}\n",
-                o.hist_control.unwrap_or("ignorespace"),
-                o.before,
-                o.after
-            ),
-        )
-        .unwrap();
-        let mut cmd = bash();
-        cmd.args(["--noprofile", "--rcfile", rc.to_str().unwrap(), "-i"])
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("TERM", "dumb")
-            .env("INPUTRC", "/dev/null")
-            .env("KTR_BIN", BIN)
-            .env("KOTOROLOR_FILE", &file);
-        if o.fork {
-            cmd.env("KOTOROLOR_NO_FUNSUB", "1");
-        }
-        let mut p = spawn_command(cmd, Some(10_000)).unwrap();
-        p.exp_string(PROMPT).unwrap();
-        Pty { p, home, file }
-    }
-
-    /// Sends keys without a newline. rexpect buffers them until flushed.
-    fn keys(&mut self, keys: &str) {
-        self.p.send(keys).unwrap();
-        self.p.flush().unwrap();
-    }
-
-    /// Types a line, waits for the next prompt, returns what the shell printed.
-    fn run(&mut self, line: &str) -> String {
-        self.p.send_line(line).unwrap();
-        self.p.exp_string(PROMPT).unwrap()
-    }
-
-    fn cmds(&self) -> Vec<String> {
-        stored(&self.file).into_iter().map(|r| r.2).collect()
-    }
-
-    fn cwd(&self) -> String {
-        std::fs::canonicalize(self.home.path())
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-/// Bash ignores SIGTERM at a prompt, so dropping the session would wait out its timeout.
-impl Drop for Pty {
-    fn drop(&mut self) {
-        quit(&mut self.p);
-    }
-}
-
-fn quit(p: &mut PtySession) {
-    let _ = p.send_line("exit");
-    let _ = p.exp_eof();
-}
-
-fn has_funsub() -> bool {
-    let out = bash()
-        .args(["-c", "((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3))) && echo yes"])
-        .output()
-        .unwrap();
-    out.stdout == b"yes\n"
-}
-
-fn both(test: impl Fn(bool)) {
-    test(false);
-    test(true);
-}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -389,6 +282,26 @@ fn unwritable_history_warns_and_the_shell_keeps_working() {
 }
 
 // ---------------------------------------------------------- old and odd shells
+
+/// Bug caught: the hot path runs an external command (slow, and it breaks on a PATH
+/// without coreutils), or Ctrl+R is rebound to a picker that cannot start without fzf.
+#[test]
+fn recording_needs_no_external_command_and_ctrl_r_stays_bash_without_fzf() {
+    both(|fork| {
+        let mut s = Pty::start(&Opts {
+            fork,
+            before: "PATH=$HOME/empty-bin",
+            ..Opts::default()
+        });
+        s.run("echo no-path");
+        assert_eq!(s.cmds(), ["echo no-path"], "fork={fork}");
+        let bound = s.run("bind -q reverse-search-history");
+        assert!(
+            bound.contains("\\C-r"),
+            "fork={fork}: Ctrl+R lost its bash binding: {bound}"
+        );
+    });
+}
 
 /// Bug caught: init breaks a shell too old for PS0 (macOS ships bash 3.2). It must load
 /// silently and leave PS0 and PROMPT_COMMAND alone.

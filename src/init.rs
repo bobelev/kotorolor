@@ -17,7 +17,7 @@ pub struct InitArgs {
 }
 
 /// Safe inside eval, whatever the path holds (spaces, quotes, $).
-fn sh_quote(s: &str) -> String {
+pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 

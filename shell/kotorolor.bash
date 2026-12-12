@@ -90,6 +90,15 @@ __ktr_precmd() {
   return $rc
 }
 
+# Ctrl+R: pick a command, put it on the line. Same file as recording, whatever the env says now.
+__ktr_widget() {
+  local out
+  out=$("$__ktr_bin" pick --file "$__ktr_file" --cwd "$PWD" --query "$READLINE_LINE") || return 0
+  READLINE_LINE=$out
+  # Past the end: readline clamps it to the end, so there is no byte versus character count to get wrong.
+  READLINE_POINT=0x7fffffff
+}
+
 __ktr_install() {
   # PS0 and ${var@a} need bash 4.4. Older shells get no recording and no errors.
   ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || return 0
@@ -107,5 +116,12 @@ __ktr_install() {
   elif [[ $PROMPT_COMMAND != *__ktr_precmd* ]]; then
     PROMPT_COMMAND=${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__ktr_precmd
   fi
+
+  # Without fzf the picker cannot open, so keep bash's own Ctrl+R. Recording still works.
+  command -v fzf > /dev/null || return 0
+  local map
+  for map in emacs-standard vi-command vi-insert; do
+    bind -m "$map" -x '"\C-r": __ktr_widget'
+  done
 }
 __ktr_install

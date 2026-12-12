@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use kotorolor::import::{self, ImportArgs};
 use kotorolor::init::{self, InitArgs};
+use kotorolor::pick::{self, PickArgs};
 use kotorolor::record;
 use kotorolor::search::{self, SearchArgs};
 
@@ -24,6 +25,8 @@ enum Command {
     Search(SearchArgs),
     /// Print the shell integration. Put eval "$(kotorolor init bash)" at the end of ~/.bash_profile
     Init(InitArgs),
+    /// Pick a command with fzf, ranked as in search. Prints it, exits 1 if aborted
+    Pick(PickArgs),
     /// Copy a bash history file into the kotorolor history (safe to rerun)
     Import(ImportArgs),
 }
@@ -45,6 +48,13 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::Pick(args) => match pick::run(&args, &file, &std::env::current_exe()?)? {
+            Some(cmd) => {
+                println!("{cmd}");
+                Ok(ExitCode::SUCCESS)
+            }
+            None => Ok(ExitCode::FAILURE),
+        },
         Command::Import(args) => {
             let done = import::run(&args, &file)?;
             println!(
