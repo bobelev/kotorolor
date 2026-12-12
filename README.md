@@ -13,7 +13,8 @@ Any other terminal sees the command as soon as it starts, even if it is still ru
 cargo install --path .
 ```
 
-Put this at the end of `~/.bash_profile`, after starship:
+Put this at the end of `~/.bash_profile`, after starship and fzf (fzf's own bash setup would
+take Ctrl+R back if it loaded later):
 
 ```sh
 eval "$(kotorolor init bash)"
@@ -143,44 +144,54 @@ history entry at each prompt and records when it changed. That costs a history c
 prompt, so it only runs when `erasedups` is in `HISTCONTROL`.
 
 Our PS0 piece goes first and our prompt hook goes last, so a prompt tool that owns either
-keeps working. The files are mode 0600 in a 0700 directory. Search and import are Rust. A
-reader reads every file, skips malformed records, and drops the unfinished tail of each
+keeps working. The files are mode 0600 in a 0700 directory. Search, the picker and
+import are Rust. A reader reads every file, skips malformed records, and drops the unfinished tail of each
 file (a shell may be mid-write).
 
 ## Numbers
 
-Measured on this Mac (bash 5.3.9, release build), against a copy of a real 52,841 line
-history (15,141 unique commands, 3.2 MB as records, in one file), 60 runs each after 5 warmups. The
-`enriched` file is the same commands with random directories (240) and times, since a
-bash_history copy has neither.
+Measured on this Mac (bash 5.3.9, release build) with a copy of a real 52,843 line history
+(14,550 distinct commands once edge whitespace is ignored, 3.2 MB as records), given random
+directories (60) and times, since a bash_history copy has neither. Python drives the binary in
+a 40x120 pty and replays the bytes it gets through a screen model, so a time ends when the
+new top row is on the screen.
 
-| `kotorolor search`, wall time per call | median | p95 |
+| Picker | median | p90 |
 | --- | --- | --- |
-| `/usr/bin/true` (process floor, python spawn included) | 6.4 ms | 10.0 ms |
-| imported, empty query | 11.9 ms | 15.3 ms |
-| imported, 5 character query | 11.5 ms | 13.3 ms |
-| enriched, empty query | 19.3 ms | 21.5 ms |
-| enriched, 5 character query | 19.0 ms | 20.7 ms |
+| Ctrl+R to the first frame on screen (process spawn included) | 19.6 ms | 20.2 ms |
+| one key to the new top row, one key at a time (60 keys) | 2.8 ms | 5.2 ms |
+| the same, 8 keys in one write | 1.5 ms | 1.9 ms |
 
-That is one call, the cost of `search`. The picker pays the read, parse and fold once, when it
-opens.
+The key figure came out 2.7, 2.9 and 3.8 ms in three runs (the 3.8 from a longer run of the
+harness that spawned many processes first). The first frame took 17.2 ms by a bare timer, and
+37 ms in that same longer run, so that run's python was slow to fork, not the picker.
 
-What limits it, from timing inside the process (median of 20 runs):
+The fzf picker this replaced took 94.5 ms for a key in the same long run, and the same with
+`reload-sync`, so the wait was fzf's and not the search.
 
-| phase | imported, empty | enriched, empty |
-| --- | --- | --- |
-| read file | 0.2 ms | 0.3 ms |
-| parse records | 1.8 ms | 3.6 ms |
-| fold to one row per command | 2.5 ms | 5.9 ms |
-| fuzzy match | under 0.1 ms (0.7 ms with a query) | under 0.1 ms (0.5 ms) |
-| score and sort | 0.7 ms | 0.6 ms |
-| print | 0.4 ms | 0.7 ms |
-| sum | 5.6 ms | 11.1 ms |
+What the picker spends (in process, median of 40 runs):
 
-The sum plus the 6.4 ms process floor lands near the wall medians (12.0 against 11.9, 17.5
-against 19.3). Parse and fold dominate. `search` pays them on every call. The picker pays
-them once at open, and each keystroke only matches, scores and sorts. The cost grows with the
-file. It is fine for years of history.
+| phase | time |
+| --- | --- |
+| read the files | 0.2 ms |
+| parse the records | 2.9 ms |
+| fold to one row per command (once, at open) | 4.4 ms |
+| rank one keystroke (match, score, sort), 1 character, 9,149 matches | 0.8 ms |
+| rank one keystroke, 5 characters, 3,764 matches | 0.8 ms |
+| the same with `--w-boundary 0` | 0.4 to 0.5 ms |
+
+Before the fold was split from the rank, every keystroke paid it: 4.8 ms a rank on the same
+records. A throwaway timer in the picker split the 2.4 ms it spends after a key arrives: 2.2
+ms in `lines()` (the rank and the formatting of 18 rows), 0.1 ms asking the terminal its
+size, 0.07 ms writing the frame. The pty and the harness add about 0.4 ms. The rank in the
+table above is 0.4 to 0.8 ms in a tight loop, so in the picker it runs about three times
+slower. A guess: the process sleeps between keys, so its caches are cold. The first key is
+the slowest (6.9 ms, 9,149 matches) and later keys fall with the match count. The cost grows
+with the file, and it is fine for years of history.
+
+`kotorolor search` reads, parses, folds and ranks once per call: 15.5 ms with no query, 16.1
+with 1 character and 15.9 with 5, against 4.8 ms for `/usr/bin/true` and 6.4 ms for
+`kotorolor --version` (python's spawn is in every line).
 
 Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt hook 6 us
 (190 us under `erasedups`). The fork form, which bash older than 5.3 uses, takes 1.3 ms and
@@ -204,6 +215,10 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 - **Input that is not UTF-8** is dropped on search and replaced on import.
 - **Import** treats every line as one command, so a multi-line lithist command comes in as
   several.
+- **A command that ends in an escaped space** (`echo a\ `) loses it in the picker, because
+  rows fold on the trimmed text.
+- **The picker needs the terminal on stdin**, which bash's `$(...)` gives it. With stdin from
+  a file or a pipe it fails on macOS ("Failed to initialize input reader").
 - **Pasting text with a newline** into the picker presses Enter, because bracketed paste is
   off.
 - **Not verified:** the fork form on a real bash 4.4 to 5.2, Linux, vi mode bindings, a
