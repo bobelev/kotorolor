@@ -6,7 +6,7 @@
 //! second one.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -292,21 +292,50 @@ fn unwritable_history_warns_and_the_shell_keeps_working() {
     });
 }
 
-/// Bug caught: the history (every command and path you typed) is readable by other users,
-/// because the directory or the shell's own file came up with a loose mode.
+/// Bugs caught: the history (every command and path you typed) is readable by other users,
+/// because the directory or the shell's file came up with a loose mode under the usual umask
+/// 022, or in a directory that already existed with 0755. And: every shell start leaves an
+/// empty file behind, even a shell that never ran a command, so the files pile up and every
+/// Ctrl+R pays to open them.
 #[test]
-fn first_start_makes_a_private_directory_and_file() {
-    let fresh = tempfile::tempdir().unwrap();
-    let dir = fresh.path().join("a/b/kotorolor");
-    let _s = Pty::start(&Opts {
-        env: &[("KOTOROLOR_DIR", dir.to_str().unwrap())],
-        ..Opts::default()
-    });
+fn a_shell_file_appears_with_its_first_command_and_stays_private() {
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&dir), 0o700);
-    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
-    assert_eq!(files.len(), 1, "one file per shell start: {files:?}");
-    assert_eq!(mode(&files[0].as_ref().unwrap().path()), 0o600);
+    let files = |d: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    };
+    both(|fork| {
+        let fresh = tempfile::tempdir().unwrap();
+        let new_dir = fresh.path().join("a/b/kotorolor");
+        let open_dir = fresh.path().join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (dir, dir_mode) in [(&new_dir, 0o700), (&open_dir, 0o755)] {
+            let mut s = Pty::start(&Opts {
+                fork,
+                before: "umask 022",
+                env: &[("KOTOROLOR_DIR", dir.to_str().unwrap())],
+                ..Opts::default()
+            });
+            assert_eq!(mode(dir), dir_mode, "fork={fork}");
+            assert_eq!(
+                files(dir),
+                Vec::<PathBuf>::new(),
+                "no command yet, no file: fork={fork}"
+            );
+            s.run("echo first");
+            let made = files(dir);
+            assert_eq!(made.len(), 1, "one file per shell: {made:?} fork={fork}");
+            assert_eq!(mode(&made[0]), 0o600, "fork={fork}");
+            assert_eq!(
+                s.run("umask").trim(),
+                "0022",
+                "our umask must not leak: fork={fork}"
+            );
+        }
+    });
 }
 
 // ---------------------------------------------------------- old and odd shells

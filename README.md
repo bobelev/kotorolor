@@ -127,7 +127,7 @@ fff. The directory step count is a port of fff's `calculate_distance_penalty`.
 ## How it works
 
 The history is a directory of append-only files, one per shell (named
-`host.start-time.pid`, made when the shell starts), plus `import` for imported lines. A shell
+`host.start-time.pid`, made by the shell's first command, so an idle shell leaves none), plus `import` for imported lines. A shell
 appends only to its own file, so appends never interleave. Each record is
 
 ```text
@@ -199,7 +199,7 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 
 ## Known limits
 
-- **One file per shell start.** Nothing removes old files, and every search reads all of
+- **One file per shell that ran a command.** Nothing removes old files, and every search reads all of
   them. On this Mac (release build, warm cache), 2000 files holding 52,843 records read in
   30 ms, against 0.13 ms for the same records in one file. That is 15 us a file, mostly
   `open()` and `close()`. Each `search` and each Ctrl+R reads them all once, so a search

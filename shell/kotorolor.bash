@@ -38,6 +38,10 @@ __ktr_warned=
 # never interleave and need no lock.
 # Bash older than 5.3 runs this in a subshell, so it warns after every command, not once.
 __ktr_append() {
+  # The first record makes this shell's file, so a shell that never runs a command leaves
+  # no empty file behind. umask 077 in a subshell keeps it private whatever the user's umask
+  # (or an open KOTOROLOR_DIR), for one fork in the life of the shell.
+  [[ -e $__ktr_file ]] || (umask 077 && : >> "$__ktr_file") 2>/dev/null
   printf '%(%s)T\t%s\t%s\0' -1 "$PWD" "$1" 2>/dev/null >> "$__ktr_file" && return 0
   [[ $__ktr_warned ]] && return 0
   __ktr_warned=1
@@ -106,8 +110,9 @@ __ktr_install() {
   printf -v __ktr_file '%s/%s.%(%s)T.%s' "$__ktr_dir" "${HOSTNAME:-host}" -2 "$$"
   [[ $- == *i* ]] || return 0
 
-  # The history holds every command and path you type: private dir, private file.
-  (umask 077 && { [[ -d $__ktr_dir ]] || mkdir -p -- "$__ktr_dir"; } && : >> "$__ktr_file")
+  # The history holds every command and path you type, so the dir is private. The file
+  # comes with the first command (__ktr_append).
+  [[ -d $__ktr_dir ]] || (umask 077 && mkdir -p -- "$__ktr_dir")
 
   # Ours first in PS0: whoever else owns PS0 (starship) keeps working behind it.
   [[ $PS0 == *__ktr_ps0* ]] || PS0=$__ktr_ps0_expr$PS0
