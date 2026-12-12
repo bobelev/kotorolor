@@ -312,9 +312,9 @@ fn first_start_makes_a_private_directory_and_file() {
 // ---------------------------------------------------------- old and odd shells
 
 /// Bug caught: the hot path runs an external command (slow, and it breaks on a PATH
-/// without coreutils), or Ctrl+R is rebound to a picker that cannot start without fzf.
+/// without coreutils), or the Ctrl+R widget needs one to bind.
 #[test]
-fn recording_needs_no_external_command_and_ctrl_r_stays_bash_without_fzf() {
+fn recording_and_the_ctrl_r_widget_need_no_external_command() {
     both(|fork| {
         let mut s = Pty::start(&Opts {
             fork,
@@ -323,10 +323,10 @@ fn recording_needs_no_external_command_and_ctrl_r_stays_bash_without_fzf() {
         });
         s.run("echo no-path");
         assert_eq!(s.cmds(), ["echo no-path"], "fork={fork}");
-        let bound = s.run("bind -q reverse-search-history");
+        let bound = s.run("bind -X");
         assert!(
-            bound.contains("\\C-r"),
-            "fork={fork}: Ctrl+R lost its bash binding: {bound}"
+            bound.contains("__ktr_widget"),
+            "fork={fork}: Ctrl+R is not bound to the picker: {bound}"
         );
     });
 }

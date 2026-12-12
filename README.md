@@ -13,14 +13,13 @@ Any other terminal sees the command as soon as it starts, even if it is still ru
 cargo install --path .
 ```
 
-Put this at the end of `~/.bash_profile`, after starship and fzf:
+Put this at the end of `~/.bash_profile`, after starship:
 
 ```sh
 eval "$(kotorolor init bash)"
 ```
 
-Needs bash 4.4 or newer, and fzf in PATH for Ctrl+R. Without fzf, Ctrl+R stays bash's own and
-recording still works. Older bash loads it and does nothing.
+Needs bash 4.4 or newer. Older bash loads it and does nothing.
 Once, to bring in the old history (safe to rerun, it adds only lines it does not have):
 
 ```sh
@@ -33,8 +32,10 @@ kotorolor import            # reads ~/.bash_history
 | --- | --- |
 | Ctrl+R | Open the picker. Text already on the line becomes the query. |
 | Ctrl+R in the picker | Cycle the mode: dir, global, here. The prompt shows which. |
+| Up, Down, Ctrl+P, Ctrl+N, Shift+Tab, Tab | Move the selection. |
+| Ctrl+U, Ctrl+W, Backspace | Clear the query, delete its last word, delete its last character. |
 | Enter | Put the command on the line (you still press Enter to run it). |
-| Esc | Leave the line as it was. |
+| Esc, Ctrl+C, Ctrl+G | Leave the line as it was. |
 
 The query takes fzf syntax: `'exact` `^prefix` `suffix$` `!negate`.
 
@@ -48,13 +49,13 @@ Modes:
 Debug a ranking without the picker:
 
 ```sh
-kotorolor search --cwd . --plain -- terraform
+kotorolor search --cwd . -- terraform
 ```
 
 ## Knobs
 
-Every one is a flag and an env var. A flag beats its env var. The picker forwards them, so
-`KOTOROLOR_W_DIR=0 kotorolor pick` and `kotorolor pick --w-dir 0` agree.
+Every one is a flag and an env var. A flag beats its env var. `search` and `pick` read the
+same ones, so `KOTOROLOR_W_DIR=0 kotorolor pick` and `kotorolor pick --w-dir 0` agree.
 
 | Flag | Env var | Default | Meaning |
 | --- | --- | --- | --- |
@@ -72,8 +73,8 @@ The picker is a child process, so it sees only exported variables. To A/B live, 
 is read when the integration loads, and recording and the picker then share that directory
 for the life of the shell.
 
-The look of the picker is `--layout=reverse --height=45% --no-multi-line`, placed before your
-`FZF_DEFAULT_OPTS`, so yours win.
+The picker is a list under the cursor, 45% of the screen high (at least 5 rows), with the
+prompt on top. It has no look knobs.
 
 ```text
 score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
@@ -127,8 +128,8 @@ bash_history copy has neither.
 | enriched, empty query | 19.3 ms | 21.5 ms |
 | enriched, 5 character query | 19.0 ms | 20.7 ms |
 
-That is one call. In the picker, fzf also starts a `sh -c` for every reload, which these
-figures leave out.
+That is one call, the cost of `search`. The picker pays the read, parse and fold once, when it
+opens.
 
 What limits it, from timing inside the process (median of 20 runs):
 
@@ -143,10 +144,9 @@ What limits it, from timing inside the process (median of 20 runs):
 | sum | 5.6 ms | 11.1 ms |
 
 The sum plus the 6.4 ms process floor lands near the wall medians (12.0 against 11.9, 17.5
-against 19.3). Parse and fold dominate and run again on every keystroke, because each
-keystroke is a new process that re-reads the file. The matcher is not the limit. The cost
-grows with the file. It is fine for years of history. A persistent process or an own TUI is
-the next step if that stops being true.
+against 19.3). Parse and fold dominate. `search` pays them on every call. The picker pays
+them once at open, and each keystroke only matches, scores and sorts. The cost grows with the
+file. It is fine for years of history.
 
 Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt hook 6 us
 (190 us under `erasedups`). The fork form, which bash older than 5.3 uses, takes 1.3 ms and
@@ -157,8 +157,8 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 - **One file per shell start.** Nothing removes old files, and every search reads all of
   them. On this Mac (release build, warm cache), 2000 files holding 52,843 records read in
   30 ms, against 0.13 ms for the same records in one file. That is 15 us a file, mostly
-  `open()` and `close()`. Every picker keystroke runs a search, so each one takes 47 ms
-  against 19 ms. Compact old files into one if that grows slow.
+  `open()` and `close()`. Each `search` and each Ctrl+R reads them all once, so a search
+  takes 47 ms against 19 ms. Compact old files into one if that grows slow.
 - **erasedups.** An immediate repeat of the last command is not recorded. If you recall a
   history entry, edit it, move off it without running it, and then submit a line bash drops,
   the edited text gets recorded.
@@ -168,14 +168,14 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 - **Unwritable history.** Bash 5.3 warns once. Older bash warns after every command.
 - **A tab in a directory name** splits the record into the wrong fields.
 - **Input that is not UTF-8** is dropped on search and replaced on import.
-- **Raw escape codes** in a command are stripped when picked, because fzf runs with `--ansi`.
 - **Import** treats every line as one command, so a multi-line lithist command comes in as
   several.
-- **Not verified:** the fork form on a real bash 4.4 to 5.2, Linux, vi mode bindings, and
-  fzf at its default 45% height in a real terminal. This Mac has bash 3.2 and 5.3 only. The
-  fork form runs in the tests through `KOTOROLOR_NO_FUNSUB`. The picker tests force fzf to
-  full screen, because a partial-height fzf waits for a cursor position that a pty does not
-  send. The 45% layout was run by hand against a fake terminal reply.
+- **Pasting text with a newline** into the picker presses Enter, because bracketed paste is
+  off.
+- **Not verified:** the fork form on a real bash 4.4 to 5.2, Linux, vi mode bindings, a
+  terminal that is not xterm compatible, and resizing the window while the picker is open
+  (it redraws at the new width, and the area keeps its height). This Mac has bash 3.2 and
+  5.3 only. The fork form runs in the tests through `KOTOROLOR_NO_FUNSUB`.
 
 ## Develop
 
@@ -184,5 +184,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The shell tests drive real bash in a pty. The picker tests also drive real fzf, and skip
-when fzf is missing. They wait on fixed sleeps of 300 to 500 ms for fzf to reload.
+The shell and widget tests drive real bash in a pty. The picker tests run the real binary in
+a pty the way bash's `$(...)` runs it (stdout is a pipe), and read the screen back through a
+terminal emulator (vt100). They wait for the picker's own redraw, not for fixed sleeps.

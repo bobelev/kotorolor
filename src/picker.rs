@@ -1,0 +1,444 @@
+//! The picker's state: query, mode, ranked rows and the selected row. No terminal I/O in
+//! here, so keys and rows test without a pty.
+//!
+//! The history is folded once per scope (all, here) and ranked again on every change of the
+//! query or the mode, so a keystroke costs a fuzzy match and a sort, no exec and no file read.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::UnicodeWidthChar;
+
+use crate::item::{self, META_WIDTH};
+use crate::rank::{Folded, Params, Ranked, Scope, fold, rank_folded};
+use crate::record::Record;
+
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
+
+pub enum Flow<'a> {
+    Go,
+    Accept(&'a str),
+    Abort,
+}
+
+pub struct Picker<'a> {
+    records: Vec<Record<'a>>,
+    cwd: PathBuf,
+    home: String,
+    /// Fixed at open: ages and recency stay put while the picker is up.
+    now: i64,
+    params: Params,
+    query: String,
+    folds: HashMap<Scope, Folded<'a>>,
+    ranked: Vec<Ranked<'a>>,
+    sel: usize,
+    top: usize,
+    /// Query or mode changed since `ranked` was computed.
+    dirty: bool,
+}
+
+impl<'a> Picker<'a> {
+    pub fn new(
+        records: Vec<Record<'a>>,
+        cwd: PathBuf,
+        home: String,
+        params: Params,
+        query: String,
+        now: i64,
+    ) -> Self {
+        let mut p = Picker {
+            records,
+            cwd,
+            home,
+            now,
+            params,
+            query,
+            folds: HashMap::new(),
+            ranked: Vec::new(),
+            sel: 0,
+            top: 0,
+            dirty: true,
+        };
+        p.sync();
+        p
+    }
+
+    /// Re-rank if the query or mode changed. Callers sync before anything that reads
+    /// `ranked`, so a burst like "git" + Down + Enter in one read acts on fresh results.
+    fn sync(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let scope = self.params.mode.scope();
+        let (records, cwd) = (&self.records, &self.cwd);
+        let folded = self
+            .folds
+            .entry(scope)
+            .or_insert_with(|| fold(records, cwd, scope));
+        self.ranked = rank_folded(folded, &self.query, &self.params, self.now);
+        self.sel = 0;
+        self.top = 0;
+        self.dirty = false;
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Flow<'a> {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => return Flow::Abort,
+            KeyCode::Char('c' | 'g') if ctrl => return Flow::Abort,
+            KeyCode::Enter => {
+                self.sync();
+                return self
+                    .ranked
+                    .get(self.sel)
+                    .map_or(Flow::Abort, |r| Flow::Accept(r.cand.cmd));
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.params.mode = self.params.mode.next();
+                self.dirty = true;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let keep = self
+                    .query
+                    .trim_end()
+                    .trim_end_matches(|c: char| !c.is_whitespace())
+                    .len();
+                self.query.truncate(keep);
+                self.dirty = true;
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.query.clear();
+                self.dirty = true;
+            }
+            KeyCode::Backspace => self.dirty |= self.query.pop().is_some(),
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Char('p') if ctrl => self.step(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
+            KeyCode::Char('n') if ctrl => self.step(1),
+            KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => {
+                self.query.push(c);
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        Flow::Go
+    }
+
+    fn step(&mut self, by: isize) {
+        self.sync();
+        let last = self.ranked.len().saturating_sub(1);
+        self.sel = self.sel.saturating_add_signed(by).min(last);
+    }
+
+    /// `h` rows of text for an area `cols` wide, and the column of the text cursor on the
+    /// first row. Layout, like fzf --layout=reverse: prompt, count, then results.
+    pub fn lines(&mut self, h: usize, cols: usize) -> (Vec<String>, usize) {
+        self.sync();
+        let usable = cols.saturating_sub(1).max(1);
+        let rows = h.saturating_sub(2);
+        if self.sel < self.top {
+            self.top = self.sel;
+        } else if rows > 0 && self.sel >= self.top + rows {
+            self.top = self.sel + 1 - rows;
+        }
+
+        let prompt = format!("{}> ", self.params.mode.name());
+        let (q, qw) = clip(&self.query, usable.saturating_sub(prompt.len()));
+        let mut out = vec![format!("\x1b[1;34m{prompt}{RESET}{q}")];
+        out.push(format!("{DIM}  {}{RESET}", self.ranked.len()));
+        for i in 0..rows {
+            let idx = self.top + i;
+            out.push(
+                self.ranked
+                    .get(idx)
+                    .map_or_else(String::new, |r| self.row(r, idx == self.sel, usable)),
+            );
+        }
+        out.truncate(h);
+        (out, prompt.len() + qw)
+    }
+
+    /// One result: marker, command (left), age and dir (right, dim). Exactly `usable`
+    /// columns wide so the selected row's background reaches the edge.
+    fn row(&self, r: &Ranked, selected: bool, usable: usize) -> String {
+        let meta_fits = usable >= 2 + 12 + 1 + META_WIDTH;
+        let cmd_w = usable.saturating_sub(2 + if meta_fits { META_WIDTH + 1 } else { 0 });
+        let cmd = fit(r.cand.cmd, cmd_w);
+        let meta = if meta_fits {
+            let m = item::meta(r, self.now, &self.home);
+            format!(" {DIM}{}{RESET}", fit(&m, META_WIDTH))
+        } else {
+            String::new()
+        };
+        if selected {
+            // Same colors as fzf's default dark theme: bg+ 236, fg+ 254, pointer 161.
+            let bg = "\x1b[48;5;236m";
+            format!("{bg}\x1b[38;5;161m> \x1b[38;5;254m{cmd}{meta}{RESET}")
+        } else {
+            format!("  {cmd}{meta}")
+        }
+    }
+}
+
+/// Text cut to `w` display columns, with newline shown as ↵ and other control characters
+/// (ESC, tab, CR) as spaces so a command can never move the cursor or restyle the screen.
+/// Returns the text and its width. A cut ends in …
+fn clip(s: &str, w: usize) -> (String, usize) {
+    let shown = |c: char| match c {
+        '\n' => '↵',
+        c if c.is_control() => ' ',
+        c => c,
+    };
+    let width = |c: char| c.width().unwrap_or(0);
+    // shortcut: width is per char, so ZWJ emoji sequences and some combining marks are off
+    // by a column or two. Worst case is a ragged right edge, not a wrapped row.
+    let total: usize = s.chars().map(|c| width(shown(c))).sum();
+    let (budget, cut) = if total <= w {
+        (w, false)
+    } else {
+        (w.saturating_sub(1), true)
+    };
+    let (mut out, mut used) = (String::new(), 0);
+    for c in s.chars().map(shown) {
+        if used + width(c) > budget {
+            break;
+        }
+        out.push(c);
+        used += width(c);
+    }
+    if cut && w > 0 {
+        out.push('…');
+        used += 1;
+    }
+    (out, used)
+}
+
+/// `clip`, then spaces up to exactly `w` columns.
+fn fit(s: &str, w: usize) -> String {
+    let (mut out, used) = clip(s, w);
+    out.extend(std::iter::repeat_n(' ', w.saturating_sub(used)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use unicode_width::UnicodeWidthStr;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn params() -> Params {
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            p: Params,
+        }
+        W::parse_from(["x"]).p
+    }
+
+    fn picker<'a>(records: Vec<Record<'a>>, cwd: &str, query: &str) -> Picker<'a> {
+        Picker::new(
+            records,
+            cwd.into(),
+            "/h".into(),
+            params(),
+            query.into(),
+            NOW,
+        )
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn press(p: &mut Picker, code: KeyCode) -> bool {
+        matches!(p.key(KeyEvent::from(code)), Flow::Go)
+    }
+
+    fn top(p: &mut Picker) -> Option<String> {
+        match p.key(KeyEvent::from(KeyCode::Enter)) {
+            Flow::Accept(cmd) => Some(cmd.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Bug caught: a burst "git" + Enter read in one batch accepts the row of the
+    /// previous query, because the re-rank waits for the end of the batch.
+    #[test]
+    fn enter_in_the_same_batch_as_typing_accepts_the_new_results() {
+        let records = vec![
+            Record {
+                ts: NOW - 10,
+                cwd: "/a",
+                cmd: "zzz newest",
+            },
+            Record {
+                ts: NOW - 900_000,
+                cwd: "/a",
+                cmd: "git status",
+            },
+        ];
+        let mut p = picker(records, "/a", "");
+        assert_eq!(p.ranked[0].cand.cmd, "zzz newest");
+        for c in "git".chars() {
+            p.key(key(c));
+        }
+        assert_eq!(top(&mut p).as_deref(), Some("git status"));
+    }
+
+    /// Bug caught: Ctrl+R skips a mode, goes the wrong way, or the cached fold of one mode
+    /// answers for another (Here must drop the far command, Dir must bring it back).
+    #[test]
+    fn ctrl_r_cycles_dir_global_here_and_back() {
+        let records = vec![
+            Record {
+                ts: NOW - 500,
+                cwd: "/w/b",
+                cmd: "zebra near",
+            },
+            Record {
+                ts: NOW - 10,
+                cwd: "/w/a",
+                cmd: "zebra far",
+            },
+        ];
+        let mut p = picker(records, "/w/b", "zebra");
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push((
+                p.params.mode.name(),
+                p.ranked.iter().map(|r| r.cand.cmd).collect::<Vec<_>>(),
+            ));
+            p.key(ctrl('r'));
+            p.sync();
+        }
+        assert_eq!(
+            seen,
+            [
+                ("dir".to_owned(), vec!["zebra near", "zebra far"]),
+                ("global".to_owned(), vec!["zebra far", "zebra near"]),
+                ("here".to_owned(), vec!["zebra near"]),
+                ("dir".to_owned(), vec!["zebra near", "zebra far"]),
+            ]
+        );
+    }
+
+    /// Bug caught: Esc, Ctrl+C or Ctrl+G does not abort, or Enter on an empty list
+    /// "accepts" something.
+    #[test]
+    fn abort_keys_abort_and_enter_on_no_match_aborts() {
+        let records = vec![Record {
+            ts: NOW,
+            cwd: "/a",
+            cmd: "ls",
+        }];
+        for k in [KeyEvent::from(KeyCode::Esc), ctrl('c'), ctrl('g')] {
+            assert!(matches!(
+                picker(records.clone(), "/a", "").key(k),
+                Flow::Abort
+            ));
+        }
+        let mut p = picker(records, "/a", "zzzz");
+        assert_eq!(top(&mut p), None);
+    }
+
+    /// Bug caught: the selection runs off either end of the list (underflow on Up at the
+    /// top) or a new query keeps a stale selection index.
+    #[test]
+    fn selection_clamps_at_both_ends_and_resets_on_a_new_query() {
+        let records = vec![
+            Record {
+                ts: NOW - 3,
+                cwd: "/a",
+                cmd: "a1",
+            },
+            Record {
+                ts: NOW - 2,
+                cwd: "/a",
+                cmd: "a2",
+            },
+            Record {
+                ts: NOW - 1,
+                cwd: "/a",
+                cmd: "b3",
+            },
+        ];
+        let mut p = picker(records, "/a", "");
+        press(&mut p, KeyCode::Up);
+        assert_eq!(p.sel, 0);
+        for _ in 0..9 {
+            p.key(ctrl('n'));
+        }
+        assert_eq!(p.sel, 2);
+        p.key(key('a'));
+        p.sync();
+        assert_eq!(p.sel, 0);
+    }
+
+    /// Bug caught: Ctrl-W eats the whole query, or stops inside the word.
+    #[test]
+    fn ctrl_w_deletes_the_last_word_only() {
+        let mut p = picker(vec![], "/a", "git  status ");
+        p.key(ctrl('w'));
+        assert_eq!(p.query, "git  ");
+        p.key(ctrl('w'));
+        assert_eq!(p.query, "");
+        p.key(ctrl('w'));
+        press(&mut p, KeyCode::Backspace);
+        assert_eq!(p.query, "");
+    }
+
+    /// Bug caught: a row wider than the terminal wraps and tears the inline area, or a raw
+    /// ESC / newline in a command reaches the tty.
+    #[test]
+    fn rows_fit_the_width_and_carry_no_control_bytes() {
+        for w in [0, 1, 2, 5, 10] {
+            let nasty = "a\x1b[31mred\nsecond\tline 日本語日本語 🦀🦀🦀";
+            let f = fit(nasty, w);
+            assert_eq!(UnicodeWidthStr::width(f.as_str()), w, "width {w}: {f:?}");
+            assert!(!f.contains(|c: char| c.is_control()));
+        }
+        assert_eq!(clip("a\nb", 10).0, "a↵b");
+    }
+
+    /// Bug caught: the selected row or the scroll window ends up off screen.
+    #[test]
+    fn selection_stays_inside_the_window_and_every_line_fits() {
+        let names: Vec<String> = (0..50).map(|i| format!("c{i}")).collect();
+        let records: Vec<_> = (0..50)
+            .map(|i| Record {
+                ts: i + 1,
+                cwd: "/a",
+                cmd: "cmd",
+            })
+            .chain(names.iter().enumerate().map(|(i, n)| Record {
+                ts: 100 + i as i64,
+                cwd: "/a",
+                cmd: n,
+            }))
+            .collect();
+        let mut p = picker(records, "/a", "");
+        for _ in 0..30 {
+            press(&mut p, KeyCode::Down);
+        }
+        let (lines, _) = p.lines(8, 60);
+        assert_eq!(lines.len(), 8);
+        let selected = |l: &String| l.contains("\x1b[48;5;236m");
+        assert_eq!(lines.iter().filter(|l| selected(l)).count(), 1);
+        for _ in 0..200 {
+            press(&mut p, KeyCode::Up);
+        }
+        let (lines, _) = p.lines(8, 60);
+        assert!(
+            selected(&lines[2]),
+            "back at the top: first result is selected"
+        );
+    }
+}

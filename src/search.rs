@@ -1,4 +1,5 @@
-//! `kotorolor search`: rank the history and print it.
+//! `kotorolor search`: rank the history and print it, best first. For scripts and for
+//! debugging a ranking without the picker.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -6,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 
-use crate::item;
 use crate::rank::{Params, rank};
 use crate::record;
 
@@ -20,9 +20,6 @@ pub struct SearchArgs {
     /// Most results to print
     #[arg(long, env = "KOTOROLOR_LIMIT", default_value_t = 1000)]
     pub limit: usize,
-    /// Print bare commands, one per line, without the meta column
-    #[arg(long)]
-    pub plain: bool,
     /// Query in fzf syntax, after "--". Several words are joined with spaces.
     #[arg(last = true)]
     pub query: Vec<String>,
@@ -34,7 +31,7 @@ pub fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Items are NUL-terminated, which is what fzf --read0 wants: commands may hold newlines.
+/// One command per line. A multi-line command prints as several lines.
 pub fn run(args: &SearchArgs, dir: &Path, out: &mut impl Write) -> io::Result<()> {
     let cwd = match &args.cwd {
         Some(dir) => dir.clone(),
@@ -43,16 +40,15 @@ pub fn run(args: &SearchArgs, dir: &Path, out: &mut impl Write) -> io::Result<()
     let bytes = record::read(dir)?;
     let records = record::parse(&bytes);
     let query = args.query.join(" ");
-    let now = now();
-    let ranked = rank(&records, &cwd.to_string_lossy(), &query, &args.params, now);
-
-    let home = std::env::var("HOME").unwrap_or_default();
+    let ranked = rank(
+        &records,
+        &cwd.to_string_lossy(),
+        &query,
+        &args.params,
+        now(),
+    );
     for r in ranked.iter().take(args.limit) {
-        if args.plain {
-            writeln!(out, "{}", r.cand.cmd)?;
-        } else {
-            write!(out, "{}\0", item::render(r, now, &home))?;
-        }
+        writeln!(out, "{}", r.cand.cmd)?;
     }
     out.flush()
 }

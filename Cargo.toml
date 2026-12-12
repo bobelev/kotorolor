@@ -6,11 +6,14 @@ description = "Instant bash history, ranked by the directory you are in"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
 neo_frizbee = { version = "0.13.3", default-features = false, features = ["std", "match_end_col"] }
+unicode-width = "0.2"
 
 [dev-dependencies]
 rexpect = "0.7"
 tempfile = "3"
+vt100 = "0.18.1"
 
 [profile.release]
 lto = true

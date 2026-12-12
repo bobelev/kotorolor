@@ -117,8 +117,6 @@ __ktr_install() {
     PROMPT_COMMAND=${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__ktr_precmd
   fi
 
-  # Without fzf the picker cannot open, so keep bash's own Ctrl+R. Recording still works.
-  command -v fzf > /dev/null || return 0
   local map
   for map in emacs-standard vi-command vi-insert; do
     bind -m "$map" -x '"\C-r": __ktr_widget'

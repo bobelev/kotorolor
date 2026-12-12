@@ -47,9 +47,9 @@ fn kotorolor(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     cmd.envs(env.iter().copied()).output().unwrap()
 }
 
-fn plain(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
+fn cmds(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Vec<String> {
     let dir = dir.to_str().unwrap();
-    let mut all = vec!["search", "--plain", "--cwd", CWD, "--dir", dir];
+    let mut all = vec!["search", "--cwd", CWD, "--dir", dir];
     all.extend_from_slice(args);
     let out = kotorolor(&all, env);
     assert!(
@@ -80,7 +80,7 @@ fn three_way() -> (TempDir, PathBuf) {
 #[test]
 fn every_knob_changes_the_ranking_by_flag_and_by_env() {
     let (_tmp, dir) = three_way();
-    let first = |args: &[&str], env: &[(&str, &str)]| plain(&dir, args, env).into_iter().next();
+    let first = |args: &[&str], env: &[(&str, &str)]| cmds(&dir, args, env).into_iter().next();
     assert_eq!(
         first(&[], &[]).as_deref(),
         Some("near-old"),
@@ -115,31 +115,28 @@ fn every_knob_changes_the_ranking_by_flag_and_by_env() {
 #[test]
 fn here_mode_by_flag_and_env_lists_only_the_cwd() {
     let (_tmp, dir) = three_way();
-    assert_eq!(plain(&dir, &["--mode", "here"], &[]), ["near-old"]);
-    assert_eq!(
-        plain(&dir, &[], &[("KOTOROLOR_MODE", "here")]),
-        ["near-old"]
-    );
+    assert_eq!(cmds(&dir, &["--mode", "here"], &[]), ["near-old"]);
+    assert_eq!(cmds(&dir, &[], &[("KOTOROLOR_MODE", "here")]), ["near-old"]);
 }
 
 /// Bug caught: an env var silently beats an explicit flag.
 #[test]
 fn flag_beats_env() {
     let (_tmp, dir) = three_way();
-    let got = plain(&dir, &["--mode", "global"], &[("KOTOROLOR_MODE", "here")]);
+    let got = cmds(&dir, &["--mode", "global"], &[("KOTOROLOR_MODE", "here")]);
     assert_eq!(got.first().map(String::as_str), Some("far-fresh"));
 }
 
 #[test]
 fn max_typos_by_flag_and_env() {
     let (_tmp, dir) = three_way();
-    assert!(plain(&dir, &["--", "nera-old"], &[]).is_empty());
+    assert!(cmds(&dir, &["--", "nera-old"], &[]).is_empty());
     assert_eq!(
-        plain(&dir, &["--max-typos", "2", "--", "nera-old"], &[]),
+        cmds(&dir, &["--max-typos", "2", "--", "nera-old"], &[]),
         ["near-old"]
     );
     assert_eq!(
-        plain(&dir, &["--", "nera-old"], &[("KOTOROLOR_MAX_TYPOS", "2")]),
+        cmds(&dir, &["--", "nera-old"], &[("KOTOROLOR_MAX_TYPOS", "2")]),
         ["near-old"]
     );
 }
@@ -149,7 +146,7 @@ fn max_typos_by_flag_and_env() {
 fn dir_by_env_and_limit_by_env() {
     let (_tmp, dir) = three_way();
     let out = kotorolor(
-        &["search", "--plain", "--cwd", CWD],
+        &["search", "--cwd", CWD],
         &[
             ("KOTOROLOR_DIR", dir.to_str().unwrap()),
             ("KOTOROLOR_LIMIT", "2"),
@@ -164,7 +161,7 @@ fn dir_by_env_and_limit_by_env() {
 fn search_reads_every_file_in_the_directory() {
     let (_tmp, dir) = history(&[(now(), CWD, "from-shell-a")]);
     std::fs::write(dir.join("other"), encode(now(), CWD, "from-shell-b")).unwrap();
-    let mut got = plain(&dir, &[], &[]);
+    let mut got = cmds(&dir, &[], &[]);
     got.sort();
     assert_eq!(got, ["from-shell-a", "from-shell-b"]);
 }
@@ -175,33 +172,5 @@ fn search_reads_every_file_in_the_directory() {
 fn missing_history_is_an_empty_result() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("none/kotorolor");
-    assert!(plain(&missing, &[], &[]).is_empty());
-}
-
-/// Bug caught: the picker output is split on newlines, cutting multi-line commands, or the
-/// meta column is glued to the command so selection cannot strip it.
-#[test]
-fn items_are_nul_terminated_meta_tab_command_and_keep_newlines() {
-    let t = now();
-    let (_tmp, dir) = history(&[
-        (t - 3 * 3600, "/home/test/proj", "cat <<EOF\nhello\nEOF"),
-        (0, "", "imported"),
-    ]);
-    let out = kotorolor(
-        &["search", "--cwd", CWD, "--dir", dir.to_str().unwrap()],
-        &[],
-    );
-    let text = String::from_utf8(out.stdout).unwrap();
-    let items: Vec<&str> = text.split_terminator('\0').collect();
-    assert_eq!(items.len(), 2);
-    let (meta, cmd) = items[0].split_once('\t').unwrap();
-    assert_eq!(cmd, "cat <<EOF\nhello\nEOF");
-    assert!(
-        meta.contains("3h") && meta.contains("~/proj"),
-        "meta was {meta:?}"
-    );
-    assert!(
-        items[1].split_once('\t').unwrap().0.contains('?'),
-        "imported has no age"
-    );
+    assert!(cmds(&missing, &[], &[]).is_empty());
 }

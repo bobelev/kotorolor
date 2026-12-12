@@ -99,25 +99,6 @@ pub struct Params {
     pub max_typos: u16,
 }
 
-impl Params {
-    /// The flags that give a child process these params.
-    pub fn to_args(&self) -> Vec<String> {
-        let Params {
-            mode,
-            w_dir,
-            w_recency,
-            w_freq,
-            max_typos,
-        } = *self;
-        let mut args = vec!["--mode".to_owned(), mode.name()];
-        args.extend(["--w-dir".to_owned(), w_dir.to_string()]);
-        args.extend(["--w-recency".to_owned(), w_recency.to_string()]);
-        args.extend(["--w-freq".to_owned(), w_freq.to_string()]);
-        args.extend(["--max-typos".to_owned(), max_typos.to_string()]);
-        args
-    }
-}
-
 /// All records of one command text (ignoring whitespace at its ends), folded into one row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate<'a> {
@@ -317,28 +298,6 @@ mod tests {
 
     fn order<'a>(ranked: &[Ranked<'a>]) -> Vec<&'a str> {
         ranked.iter().map(|r| r.cand.cmd).collect()
-    }
-
-    /// Bug caught: a param the picker forgets to forward, so the fzf reload ranks with
-    /// defaults while the user's flag only affects the first screen.
-    #[test]
-    fn to_args_round_trips_through_the_parser() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Wrap {
-            #[command(flatten)]
-            params: Params,
-        }
-        let params = Params {
-            mode: Mode::Here,
-            w_dir: -0.25,
-            w_recency: 7.5,
-            w_freq: 0.0,
-            max_typos: 3,
-        };
-        let args = std::iter::once("x".to_owned()).chain(params.to_args());
-        assert_eq!(Wrap::parse_from(args).params, params);
-        assert_eq!(Mode::Dir.next().next().next(), Mode::Dir);
     }
 
     #[test]

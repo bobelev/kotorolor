@@ -36,7 +36,7 @@ pub struct Opts<'a> {
     pub after: &'a str,
     pub hist_control: Option<&'a str>,
     pub fork: bool,
-    /// fzf needs a real terminal type. Plain readline output is simpler with "dumb".
+    /// The picker needs a real terminal type. Plain readline output is simpler with "dumb".
     pub term: Option<&'a str>,
     /// Extra environment for the shell.
     pub env: &'a [(&'a str, &'a str)],

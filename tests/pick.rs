@@ -1,179 +1,376 @@
-//! Ctrl+R through real bash, the real widget, the real binary and real fzf, in a pty.
+//! `kotorolor pick` in a real pty, started the way bash's $(...) starts it: stdout is a
+//! pipe, stdin, stderr and the controlling terminal are the pty.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::num::NonZeroU16;
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rexpect::session::{PtySession, spawn_command};
 
 mod common;
-use common::{Opts, Pty};
+use common::BIN;
 
-fn now() -> i64 {
-    SystemTime::now()
+/// The picker ends every frame with this (synchronized update end), so waiting for it
+/// waits for exactly one redraw.
+const FRAME_END: &str = "\x1b[?2026l";
+
+/// Records in two directories. Near /w/a: zebra --stripes (newest of the zebras), the
+/// multi-line one, the one with an ESC and a very wide one. /w/b holds zebra --other.
+fn history() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("history");
+    std::fs::create_dir(&dir).unwrap();
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64
+        .as_secs() as i64;
+    let wide = format!("echo {} end", "日本語".repeat(30));
+    let records = [
+        (now - 100, "/w/a", "echo alpha"),
+        (now - 200, "/w/a", "zebra --stripes"),
+        (now - 300, "/w/b", "zebra --other"),
+        (now - 400, "/w/a", "cat <<EOF\nzz line\nEOF"),
+        (now - 500, "/w/a", "printf '\x1b[31mred\x1b[0m' # esc"),
+        (now - 600, "/w/a", wide.as_str()),
+    ];
+    let bytes: Vec<u8> = records
+        .iter()
+        .flat_map(|(ts, cwd, cmd)| kotorolor::record::encode(*ts, cwd, cmd))
+        .collect();
+    std::fs::write(dir.join("shell"), bytes).unwrap();
+    (tmp, dir)
 }
 
-fn has_fzf() -> bool {
-    std::process::Command::new("fzf")
-        .arg("--version")
-        .output()
-        .is_ok()
+/// What a finished run left behind.
+struct Done {
+    /// Exit status of the picker.
+    rc: i32,
+    /// What it printed on stdout.
+    out: String,
+    /// stty -a before and after were the same.
+    restored: bool,
+    /// Every byte the picker wrote to the terminal, before the shell printed the result.
+    bytes: Vec<u8>,
+    rows: u16,
+    cols: u16,
 }
 
-/// A shell in a directory with a near command, a more recent far one, and a multi-line one.
-fn shell() -> Option<Pty> {
-    shell_with(&[])
-}
-
-fn shell_with(extra_env: &[(&str, &str)]) -> Option<Pty> {
-    if !has_fzf() {
-        eprintln!("skipped: fzf is not in PATH");
-        return None;
+impl Done {
+    /// The screen as a terminal shows it once the picker is gone.
+    fn screen(&self) -> vt100::Parser {
+        let mut term = vt100::Parser::new(
+            NonZeroU16::new(self.rows).unwrap(),
+            NonZeroU16::new(self.cols).unwrap(),
+            1000,
+        );
+        term.process(&self.bytes);
+        term
     }
-    // Full screen: a partial-height fzf asks the terminal for the cursor position and waits.
-    let mut env = vec![("FZF_DEFAULT_OPTS", "--height=100%")];
-    env.extend_from_slice(extra_env);
-    let s = Pty::start(&Opts {
-        term: Some("xterm-256color"),
-        env: &env,
-        ..Opts::default()
-    });
-    let cwd = s.cwd();
-    let t = now();
-    s.seed(&[
-        (t - 300, &cwd, "echo near-marker"),
-        (t - 60, "/elsewhere/far", "echo far-marker"),
-        (t - 500, &cwd, "echo ml-1\necho ml-2"),
-    ]);
-    Some(s)
 }
 
-/// fzf reloads after every keystroke and mode switch. The screen shows the old list until
-/// then, so a test that picks too early would pick from stale rows.
-fn settle() {
-    std::thread::sleep(Duration::from_millis(500));
+struct Run {
+    p: PtySession,
+    seen: Vec<u8>,
+    rows: u16,
+    cols: u16,
 }
 
-/// Picks the top row, runs it, returns what the shell printed after the picker closed.
-fn pick_and_run(s: &mut Pty) -> String {
-    settle();
-    s.keys("\r");
-    std::thread::sleep(Duration::from_millis(300));
-    s.p.send_line("").unwrap();
-    let out = s.p.exp_string(common::PROMPT).unwrap();
-    // Fullscreen fzf leaves the alternate screen right before the shell prints again.
-    out.rsplit("\x1b[?1049l").next().unwrap().to_owned()
+/// rexpect hands back each byte as a char.
+fn as_bytes(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.chars().map(|c| c as u8)
 }
 
-/// Bug caught: the widget fills the wrong command, or ranking by directory does not reach
-/// the screen (far-marker is the more recent one).
+impl Run {
+    /// Starts the picker after `filler` lines of shell output and a prompt, in a `rows` x
+    /// `cols` terminal.
+    fn start(dir: &Path, args: &[&str], rows: u16, cols: u16, filler: usize) -> Run {
+        let script = format!(
+            r#"stty rows {rows} cols {cols}
+            same() {{ stty -a | sed -E 's/ -?pendin//g'; }}
+            before=$(same)
+            i=0; while [ $i -lt {filler} ]; do echo "filler $i"; i=$((i+1)); done
+            printf 'PROMPT$ '
+            out=$("$@"); rc=$?
+            [ "$(same)" = "$before" ] && same=1 || same=0
+            printf 'RC=%s SAME=%s HEX=%s\n' "$rc" "$same" "$(printf %s "$out" | od -An -v -tx1 | tr -d ' \n')""#
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script, "sh", BIN, "pick", "--dir"])
+            .arg(dir)
+            .args(args)
+            .env("TERM", "xterm-256color")
+            .env("HOME", "/home/test")
+            .env_remove("KOTOROLOR_MODE")
+            .env_remove("KOTOROLOR_W_DIR")
+            .env_remove("KOTOROLOR_W_RECENCY")
+            .env_remove("KOTOROLOR_W_FREQ")
+            .env_remove("KOTOROLOR_MAX_TYPOS");
+        let p = spawn_command(cmd, Some(10_000)).unwrap();
+        Run {
+            p,
+            seen: Vec::new(),
+            rows,
+            cols,
+        }
+    }
+
+    /// Waits for the next redraw.
+    fn frame(&mut self) {
+        let before = self.p.exp_string(FRAME_END).unwrap();
+        self.seen.extend(as_bytes(&before));
+        self.seen.extend(FRAME_END.bytes());
+    }
+
+    /// Sends one key (or a burst) and waits for the redraw it causes.
+    fn key(&mut self, keys: &str) {
+        self.send(keys);
+        self.frame();
+    }
+
+    fn send(&mut self, keys: &str) {
+        self.p.send(keys).unwrap();
+        self.p.flush().unwrap();
+    }
+
+    fn finish(mut self) -> Done {
+        let (before, hit) = self
+            .p
+            .exp_regex(r"RC=\d+ SAME=\d HEX=[0-9a-f]*\r?\n")
+            .unwrap();
+        self.seen.extend(as_bytes(&before));
+        let field = |name: &str| {
+            let tail = &hit[hit.find(name).unwrap() + name.len()..];
+            tail.split([' ', '\r', '\n']).next().unwrap().to_owned()
+        };
+        let hex = field("HEX=");
+        let out: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        Done {
+            rc: field("RC=").parse().unwrap(),
+            out: String::from_utf8(out).unwrap(),
+            restored: field("SAME=") == "1",
+            bytes: self.seen,
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+}
+
+/// Sends each key and waits for its redraw, then Enter, and returns the result.
+fn session(keys: &[&str], cwd: &str) -> Done {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", cwd], 24, 80, 0);
+    r.frame();
+    for k in keys {
+        r.key(k);
+    }
+    r.send("\r");
+    r.finish()
+}
+
+/// Bug caught: typing and Enter in one write (a paste, a fast typist, or a script) picks the
+/// row of the previous query, because the re-rank waits for the end of the batch.
 #[test]
-fn ctrl_r_offers_the_nearest_directory_command_first() {
-    let Some(mut s) = shell() else { return };
-    s.keys("\x12");
-    s.p.exp_string("near-marker").unwrap();
-    let out = pick_and_run(&mut s);
-    assert!(
-        out.contains("\r\nnear-marker\r\n") && !out.contains("far-marker"),
-        "{out:?}"
-    );
+fn typing_and_enter_in_one_write_take_the_new_querys_top_row() {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a"], 24, 80, 0);
+    r.frame();
+    r.send("zebra\r");
+    let done = r.finish();
+    assert_eq!((done.rc, done.out.as_str()), (0, "zebra --stripes"));
+    assert!(done.restored);
 }
 
-/// Bug caught: the cursor lands at the start (or mid-line) after a pick, so the next
-/// keystroke edits the wrong place. Multibyte text in a UTF-8 locale is the hard case.
+/// Bug caught: Ctrl+R skips a mode or the cycle does not close, or a mode keeps ranking
+/// with the previous mode's rows. From /w/b the nearest zebra is --other, the newest is
+/// --stripes, and Here drops everything outside /w/b.
 #[test]
-fn the_cursor_ends_up_after_the_picked_command() {
-    let Some(mut s) = shell_with(&[("LC_ALL", "en_US.UTF-8")]) else {
-        return;
+fn ctrl_r_cycles_dir_global_here_and_back_to_dir() {
+    let pick = |ctrl_rs: usize| {
+        let mut keys = vec!["zebra"];
+        keys.extend(vec!["\x12"; ctrl_rs]);
+        keys.push("\r");
+        let (_tmp, dir) = history();
+        let mut r = Run::start(&dir, &["--cwd", "/w/b"], 24, 80, 0);
+        r.frame();
+        for k in &keys[..keys.len() - 1] {
+            r.key(k);
+        }
+        r.send("\r");
+        r.finish().out
     };
-    let cwd = s.cwd();
-    s.seed(&[(now() - 10, &cwd, "echo héllo-marker")]);
-    s.keys("\x12");
-    // rexpect reads bytes as chars, so match the ASCII tail of the multibyte word.
-    s.p.exp_string("llo-marker").unwrap();
-    settle();
-    s.keys("\r");
-    std::thread::sleep(Duration::from_millis(300));
-    s.keys("Z");
-    s.p.send_line("").unwrap();
-    let out = s.p.exp_string(common::PROMPT).unwrap();
-    assert!(out.contains("llo-markerZ\r\n"), "{out:?}");
+    assert_eq!(pick(0), "zebra --other", "dir");
+    assert_eq!(pick(1), "zebra --stripes", "global");
+    assert_eq!(pick(2), "zebra --other", "here");
+    assert_eq!(pick(3), "zebra --other", "dir again");
 }
 
-/// Bug caught: the text already on the command line is dropped, or the query does not filter.
+/// Bug caught: a key does nothing, moves the wrong way, runs off the list, or edits the
+/// query wrongly. Each case picks "zebra" (stripes first, then other) after the keys.
 #[test]
-fn ctrl_r_starts_from_what_you_already_typed() {
-    let Some(mut s) = shell() else { return };
-    s.keys("far-m");
-    s.keys("\x12");
-    s.p.exp_string("far-marker").unwrap();
-    // The query is on the line, so the list holds the far command alone.
-    let out = pick_and_run(&mut s);
-    assert!(out.contains("\r\nfar-marker\r\n"), "{out:?}");
+fn navigation_and_editing_keys() {
+    const DOWN: &str = "\x1b[B";
+    const UP: &str = "\x1b[A";
+    const STRIPES: &str = "zebra --stripes";
+    const OTHER: &str = "zebra --other";
+    let cases: [(&str, &[&str], &str); 11] = [
+        ("Down", &["zebra", DOWN], OTHER),
+        ("Ctrl-N", &["zebra", "\x0e"], OTHER),
+        ("Tab", &["zebra", "\t"], OTHER),
+        ("Down then Up", &["zebra", DOWN, UP], STRIPES),
+        ("Down then Ctrl-P", &["zebra", DOWN, "\x10"], STRIPES),
+        ("Tab then Shift-Tab", &["zebra", "\t", "\x1b[Z"], STRIPES),
+        (
+            "Down past the end stays on the last",
+            &["zebra", DOWN, DOWN, DOWN, DOWN],
+            OTHER,
+        ),
+        ("Up at the top stays on the first", &["zebra", UP], STRIPES),
+        (
+            "Ctrl-U clears the query",
+            &["zebra", "\x15", "alpha"],
+            "echo alpha",
+        ),
+        (
+            "Ctrl-W drops the last word",
+            &["alpha zebra", "\x17", "\x17", "stripes"],
+            STRIPES,
+        ),
+        ("Backspace", &["zebraX", "\x7f"], STRIPES),
+    ];
+    for (name, keys, want) in cases {
+        let done = session(keys, "/w/a");
+        // Ctrl-W twice empties "alpha zebra", so "stripes" is typed afresh.
+        assert_eq!((done.rc, done.out.as_str()), (0, want), "{name}");
+    }
 }
 
-/// Bug caught: Ctrl+R inside the picker does not change the mode, or changes the prompt
-/// but keeps reloading with the old mode.
+/// Bug caught: Esc, Ctrl-C or Ctrl-G leaves the terminal raw, exits 0 (the widget would
+/// paste an empty command) or prints something. Enter with nothing matching must abort too.
 #[test]
-fn ctrl_r_inside_the_picker_switches_to_global() {
-    let Some(mut s) = shell() else { return };
-    s.keys("\x12");
-    s.p.exp_string("dir>").unwrap();
-    settle();
-    s.keys("\x12");
-    s.p.exp_string("global>").unwrap();
-    // Typing reloads with the mode named in the prompt, not the one the picker started in.
-    s.keys("marker");
-    // Global mode has no directory signal, so the more recent far command leads.
-    let out = pick_and_run(&mut s);
-    assert!(out.contains("\r\nfar-marker\r\n"), "{out:?}");
+fn abort_keys_and_enter_on_no_match_exit_1_with_no_output_and_a_restored_terminal() {
+    for (name, keys) in [
+        ("Esc", vec!["zebra", "\x1b"]),
+        ("Ctrl-C", vec!["zebra", "\x03"]),
+        ("Ctrl-G", vec!["zebra", "\x07"]),
+        ("Enter, no match", vec!["qqqqzzzz", "\r"]),
+    ] {
+        let (_tmp, dir) = history();
+        let mut r = Run::start(&dir, &["--cwd", "/w/a"], 24, 80, 0);
+        r.frame();
+        let (last, rest) = keys.split_last().unwrap();
+        for k in rest {
+            r.key(k);
+        }
+        r.send(last);
+        let done = r.finish();
+        assert_eq!(
+            (done.rc, done.out.as_str(), done.restored),
+            (1, "", true),
+            "{name}"
+        );
+    }
 }
 
-/// Bug caught: Here mode lists commands from other directories, or the cycle never gets
-/// to it (dir, global, here).
+/// Bug caught: a multi-line command is cut at its first newline on the way out, or drawn as
+/// several rows that tear the area.
 #[test]
-fn here_mode_in_the_picker_hides_commands_from_other_directories() {
-    let Some(mut s) = shell() else { return };
-    s.keys("far-m");
-    s.keys("\x12");
-    s.p.exp_string("dir>").unwrap();
-    settle();
-    s.keys("\x12");
-    s.p.exp_string("global>").unwrap();
-    settle();
-    s.keys("\x12");
-    s.p.exp_string("here>").unwrap();
-    settle();
-    // Nothing in this directory matches "far-m": fzf exits empty and the line stays as typed.
-    s.keys("\r");
-    std::thread::sleep(Duration::from_millis(300));
-    s.p.send_line("").unwrap();
-    let out = s.p.exp_string(common::PROMPT).unwrap();
-    let shown = out.rsplit("\x1b[?1049l").next().unwrap();
-    assert!(shown.contains("far-m: command not found"), "{shown:?}");
+fn a_multi_line_command_comes_back_whole_and_shows_as_one_row() {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a"], 24, 80, 0);
+    r.frame();
+    r.key("zz line");
+    let shown = String::from_utf8_lossy(&r.seen).into_owned();
+    assert!(shown.contains("cat <<EOF↵zz line↵EOF"), "{shown:?}");
+    r.send("\r");
+    let done = r.finish();
+    assert_eq!(done.out, "cat <<EOF\nzz line\nEOF");
 }
 
-/// Bug caught: a multi-line command is cut at the newline on its way through fzf and the
-/// widget.
+/// Bug caught: an ESC (or other control byte) in a command reaches the terminal and
+/// restyles it, or is lost on the way back (fzf --ansi used to strip it from the pick).
 #[test]
-fn multi_line_command_survives_the_picker() {
-    let Some(mut s) = shell() else { return };
-    s.keys("\x12");
-    s.keys("ml-1");
-    s.p.exp_string("ml-2").unwrap();
-    let out = pick_and_run(&mut s);
-    assert!(out.contains("ml-1\r\nml-2\r\n"), "{out:?}");
+fn an_escape_in_a_command_never_reaches_the_screen_and_comes_back_untouched() {
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a"], 24, 80, 0);
+    r.frame();
+    r.key("# esc");
+    assert!(!String::from_utf8_lossy(&r.seen).contains("\x1b[31mred"));
+    r.send("\r");
+    let done = r.finish();
+    assert_eq!(done.out, "printf '\x1b[31mred\x1b[0m' # esc");
 }
 
-/// Bug caught: Esc in the picker wipes or runs what you had typed.
+/// Bug caught: a row wider than the terminal (narrow window, wide characters) wraps and
+/// tears the area.
 #[test]
-fn aborting_leaves_the_command_line_alone() {
-    let Some(mut s) = shell() else { return };
-    s.keys("echo keep-me");
-    s.keys("\x12");
-    s.p.exp_string("dir>").unwrap();
-    s.keys("\x1b");
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    s.p.send_line("").unwrap();
-    let out = s.p.exp_string(common::PROMPT).unwrap();
-    assert!(out.contains("\r\nkeep-me\r\n"), "{out:?}");
+fn no_row_wraps_in_a_narrow_terminal_or_with_wide_characters() {
+    for cols in [20u16, 60] {
+        let (_tmp, dir) = history();
+        let mut r = Run::start(&dir, &["--cwd", "/w/a", "--query", "e"], 30, cols, 0);
+        r.frame();
+        let mut term = vt100::Parser::new(
+            NonZeroU16::new(30).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+            0,
+        );
+        term.process(&r.seen);
+        let wrapped: Vec<u16> = (0..30)
+            .filter(|&row| term.screen().row_wrapped(row))
+            .collect();
+        assert!(
+            wrapped.is_empty(),
+            "{cols} columns, wrapped rows {wrapped:?}"
+        );
+        r.send("\x1b");
+        r.finish();
+    }
+}
+
+/// Bug caught: the picker leaves raw mode on, the cursor hidden, rows of its list on the
+/// screen, or the shell output above it scrolled or eaten. Started on the last row of a
+/// full screen, so the area has to scroll the screen to make room.
+#[test]
+fn the_terminal_is_restored_and_the_area_wiped_at_the_bottom_of_a_full_screen() {
+    let (rows, cols, filler) = (24u16, 80u16, 23);
+    let (_tmp, dir) = history();
+    let mut r = Run::start(&dir, &["--cwd", "/w/a"], rows, cols, filler);
+    r.frame();
+    r.key("zebra");
+    r.send("\x1b");
+    let done = r.finish();
+    assert!(done.restored, "stty -a differs after the picker");
+    let term = done.screen();
+    let screen = term.screen();
+    // 45% of 24 rows is a 10 row area, so the screen scrolled by 9. The 14 rows above the
+    // area are the last 14 filler lines, untouched.
+    let area_top = rows - 10;
+    let shown: Vec<String> = screen.rows(0, cols).collect();
+    let above: Vec<String> = (filler - area_top as usize..filler)
+        .map(|i| format!("filler {i}"))
+        .collect();
+    assert_eq!(shown[..area_top as usize], above[..]);
+    assert!(
+        shown[area_top as usize..].iter().all(|l| l.is_empty()),
+        "area not wiped: {:?}",
+        &shown[area_top as usize..]
+    );
+    assert_eq!(screen.cursor_position(), (area_top, 0));
+    assert!(!screen.hide_cursor(), "cursor left hidden");
+}
+
+/// Bug caught: a first run, before any command was recorded, errors out instead of showing
+/// an empty list.
+#[test]
+fn a_missing_history_directory_is_an_empty_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Run::start(&tmp.path().join("none"), &[], 24, 80, 0);
+    r.frame();
+    r.key("x");
+    r.send("\r");
+    let done = r.finish();
+    assert_eq!((done.rc, done.out.as_str(), done.restored), (1, "", true));
 }

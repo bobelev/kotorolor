@@ -1,8 +1,10 @@
-//! How one ranked candidate looks in the picker: a dim meta column, a tab, the command.
+//! How a ranked candidate's age and directory look in the picker.
 
 use crate::rank::Ranked;
 
-const DIR_WIDTH: usize = 24;
+pub const DIR_WIDTH: usize = 24;
+/// Age (4 columns), a space, then the directory.
+pub const META_WIDTH: usize = 4 + 1 + DIR_WIDTH;
 
 /// "5s" "3m" "2h" "9d" "4mo" "2y". "?" when the time is unknown (imported).
 pub fn age(ts: i64, now: i64) -> String {
@@ -55,15 +57,13 @@ pub fn short_dir(dir: &str, home: &str, width: usize) -> String {
     format!("…{tail}")
 }
 
-/// `<dim age and dir>\t<command>`. Both columns have a fixed width, so the tab
-/// lands on the same stop in every row.
-pub fn render(r: &Ranked, now: i64, home: &str) -> String {
-    let meta = format!(
-        "{:<4} {:<DIR_WIDTH$}",
+/// Age and directory of the latest run, "3h   ~/x/terraform-modules".
+pub fn meta(r: &Ranked, now: i64, home: &str) -> String {
+    format!(
+        "{:<4} {}",
         age(r.cand.last_ts, now),
         short_dir(r.cand.last_cwd, home, DIR_WIDTH)
-    );
-    format!("\x1b[2m{meta}\x1b[0m\t{}", r.cand.cmd)
+    )
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ enum Command {
     Search(SearchArgs),
     /// Print the shell integration. Put eval "$(kotorolor init bash)" at the end of ~/.bash_profile
     Init(InitArgs),
-    /// Pick a command with fzf, ranked as in search. Prints it, exits 1 if aborted
+    /// Pick a command from a list under the cursor, ranked as in search. Prints it, exits 1 if aborted
     Pick(PickArgs),
     /// Copy a bash history file into the kotorolor history (safe to rerun)
     Import(ImportArgs),
@@ -48,7 +48,7 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Command::Pick(args) => match pick::run(&args, &dir, &std::env::current_exe()?)? {
+        Command::Pick(args) => match pick::run(&args, &dir)? {
             Some(cmd) => {
                 println!("{cmd}");
                 Ok(ExitCode::SUCCESS)
@@ -69,7 +69,7 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
-        // fzf closes the pipe when it kills a stale reload. That is not an error.
+        // `kotorolor search | head` closes the pipe early. That is not an error.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kotorolor: {e}");
