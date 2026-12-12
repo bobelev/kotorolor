@@ -24,7 +24,7 @@ const RECENCY_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
 /// A command run this many times counts as fully frequent.
 const FREQUENCY_SATURATION: f64 = 100.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum Mode {
     /// Boost commands run in or near the current directory
     Dir,
@@ -44,10 +44,25 @@ impl Mode {
         }
     }
 
+    pub fn scope(self) -> Scope {
+        match self {
+            Mode::Here => Scope::Here,
+            Mode::Dir | Mode::Global => Scope::All,
+        }
+    }
+
     pub fn name(self) -> String {
         self.to_possible_value()
             .map_or_else(String::new, |v| v.get_name().to_owned())
     }
+}
+
+/// Which runs a fold counts. Dir and Global differ only in weights, so they share one fold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scope {
+    All,
+    /// Runs in the current directory or below.
+    Here,
 }
 
 /// Every field is a flag and an env var, so the ranking can be tuned live.
@@ -157,12 +172,21 @@ fn proximity(mode: Mode, up: Option<u32>) -> f64 {
     }
 }
 
-/// One row per distinct command. In Here mode only runs in scope count.
-fn fold<'a>(records: &[Record<'a>], cwd: &Path, mode: Mode) -> Vec<Candidate<'a>> {
+/// The per-open half of ranking: one row per distinct command, run counts and directory
+/// distance folded in. It depends on the records, the directory and the scope, not on the
+/// query or the weights, so a picker folds once and ranks on every keystroke.
+#[derive(Debug)]
+pub struct Folded<'a> {
+    scope: Scope,
+    cands: Vec<Candidate<'a>>,
+}
+
+/// One row per distinct command. In Here scope only runs in scope count.
+pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> {
     let mut by_cmd: HashMap<&str, Candidate> = HashMap::new();
     for (idx, r) in records.iter().enumerate() {
         let up = (!r.cwd.is_empty()).then(|| steps_up(cwd, Path::new(r.cwd)));
-        if mode == Mode::Here && up != Some(0) {
+        if scope == Scope::Here && up != Some(0) {
             continue;
         }
         let c = by_cmd.entry(r.cmd).or_insert(Candidate {
@@ -183,7 +207,10 @@ fn fold<'a>(records: &[Record<'a>], cwd: &Path, mode: Mode) -> Vec<Candidate<'a>
             (c.last_ts, c.last_cwd, c.last_idx) = (r.ts, r.cwd, idx);
         }
     }
-    by_cmd.into_values().collect()
+    Folded {
+        scope,
+        cands: by_cmd.into_values().collect(),
+    }
 }
 
 /// What a perfect hit scores: each positive atom matched against itself.
@@ -200,8 +227,7 @@ fn fuzzy_ceiling(patterns: &[Pattern], config: &Config) -> f64 {
         .sum()
 }
 
-/// Candidates that match the query, best first. Query atoms are fzf-style
-/// (`'exact` `^prefix` `suffix$` `!negate`).
+/// Fold, then rank once. A picker folds once and calls `rank_folded` per keystroke.
 pub fn rank<'a>(
     records: &[Record<'a>],
     cwd: &str,
@@ -209,7 +235,20 @@ pub fn rank<'a>(
     params: &Params,
     now: i64,
 ) -> Vec<Ranked<'a>> {
-    let cands = fold(records, Path::new(cwd), params.mode);
+    let folded = fold(records, Path::new(cwd), params.mode.scope());
+    rank_folded(&folded, query, params, now)
+}
+
+/// Candidates that match the query, best first. Query atoms are fzf-style
+/// (`'exact` `^prefix` `suffix$` `!negate`). `folded` must come from `params.mode.scope()`.
+pub fn rank_folded<'a>(
+    folded: &Folded<'a>,
+    query: &str,
+    params: &Params,
+    now: i64,
+) -> Vec<Ranked<'a>> {
+    debug_assert_eq!(folded.scope, params.mode.scope());
+    let cands = &folded.cands;
 
     let patterns = Pattern::parse_query(query);
     let config = Config::default()
@@ -476,6 +515,37 @@ mod tests {
         assert_eq!(
             order(&rank(&records, CWD, "terrafrom", &p, NOW)),
             ["terraform plan"]
+        );
+    }
+
+    /// Bug caught: a fold that keeps state from one query to the next, or that Dir and
+    /// Global cannot share, so the picker's cache answers differently from a fresh rank.
+    #[test]
+    fn one_fold_answers_every_query_like_a_fresh_rank() {
+        let records = [
+            rec(NOW - 10, CWD, "tf plan"),
+            rec(NOW - 20, "/var/log", "tf apply"),
+            rec(NOW - 30, CWD, "echo plan"),
+            rec(NOW - 40, "/elsewhere", "tf plan"),
+            rec(0, "", "imported plan"),
+        ];
+        for mode in [Mode::Dir, Mode::Global, Mode::Here] {
+            let params = only(mode, 0.5, 0.3, 0.1);
+            let folded = fold(&records, Path::new(CWD), mode.scope());
+            for query in ["", "plan", "tf", "!tf", "^echo", "plan"] {
+                assert_eq!(
+                    rank_folded(&folded, query, &params, NOW),
+                    rank(&records, CWD, query, &params, NOW),
+                    "{mode:?} {query:?}"
+                );
+            }
+        }
+        // Dir and Global share one fold: ranking Global from a Dir fold changes nothing.
+        let dir_fold = fold(&records, Path::new(CWD), Mode::Dir.scope());
+        let global = only(Mode::Global, 0.5, 0.3, 0.1);
+        assert_eq!(
+            rank_folded(&dir_fold, "plan", &global, NOW),
+            rank(&records, CWD, "plan", &global, NOW)
         );
     }
 
