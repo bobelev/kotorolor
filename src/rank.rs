@@ -207,19 +207,53 @@ pub struct Folded<'a> {
     cands: Vec<Candidate<'a>>,
 }
 
+/// Per record, where it sits among the imported ones (the last is 1), 0 for a record with a
+/// time. Counted over every record, whatever the scope, so a position does not move with the
+/// mode.
+fn import_positions<'r>(records: &'r [Record<'_>]) -> impl Iterator<Item = f64> + 'r {
+    let imports = records.iter().filter(|r| r.ts <= 0).count();
+    records.iter().scan(0u32, move |seen, r| {
+        Some(if r.ts <= 0 {
+            *seen += 1;
+            f64::from(*seen) / imports as f64
+        } else {
+            0.0
+        })
+    })
+}
+
+impl<'a> Candidate<'a> {
+    fn first(cmd: &'a str, r: &Record<'a>, idx: usize) -> Self {
+        Candidate {
+            cmd,
+            last_ts: r.ts,
+            last_cwd: r.cwd,
+            last_idx: idx,
+            count: 0,
+            imported: 0.0,
+            up: None,
+        }
+    }
+
+    /// Counts one more run of this command.
+    fn absorb(&mut self, r: &Record<'a>, idx: usize, up: Option<u32>, imported: f64) {
+        self.count += 1;
+        self.imported = self.imported.max(imported);
+        self.up = match (self.up, up) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Imports have ts 0 and files are read in name order, so position is not time order.
+        if (r.ts, idx) > (self.last_ts, self.last_idx) {
+            (self.last_ts, self.last_cwd, self.last_idx) = (r.ts, r.cwd, idx);
+        }
+    }
+}
+
 /// One row per distinct command. In Here scope only runs in scope count.
 pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> {
     let mut by_cmd: HashMap<&str, Candidate> = HashMap::new();
-    // Counted over every record, whatever the scope, so a position does not move with the mode.
-    let imports = records.iter().filter(|r| r.ts <= 0).count();
-    let mut import_no = 0;
-    for (idx, r) in records.iter().enumerate() {
-        let imported = if r.ts <= 0 {
-            import_no += 1;
-            import_no as f64 / imports as f64
-        } else {
-            0.0
-        };
+    for ((idx, r), imported) in records.iter().enumerate().zip(import_positions(records)) {
         // Bash keeps trailing spaces as typed, so "vim x" and "vim x " are one command.
         // shortcut: a command that ends in an escaped space (`echo a\ `) loses it. Keep the
         // text as typed (and fold on the trim) if anyone runs one.
@@ -231,25 +265,10 @@ pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> 
         if scope == Scope::Here && up != Some(0) {
             continue;
         }
-        let c = by_cmd.entry(cmd).or_insert(Candidate {
-            cmd,
-            last_ts: r.ts,
-            last_cwd: r.cwd,
-            last_idx: idx,
-            count: 0,
-            imported: 0.0,
-            up: None,
-        });
-        c.count += 1;
-        c.imported = c.imported.max(imported);
-        c.up = match (c.up, up) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        // Imports have ts 0 and files are read in name order, so position is not time order.
-        if (r.ts, idx) > (c.last_ts, c.last_idx) {
-            (c.last_ts, c.last_cwd, c.last_idx) = (r.ts, r.cwd, idx);
-        }
+        by_cmd
+            .entry(cmd)
+            .or_insert_with(|| Candidate::first(cmd, r, idx))
+            .absorb(r, idx, up, imported);
     }
     Folded {
         scope,

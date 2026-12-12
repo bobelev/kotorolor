@@ -26,6 +26,23 @@ pub struct PickArgs {
     pub params: Params,
 }
 
+/// Blocks for one event, then takes everything already queued: fast typing costs one rank.
+fn next_flow<'a>(picker: &mut Picker<'a>) -> io::Result<Flow<'a>> {
+    let mut flow = Flow::Go;
+    let mut next = Some(event::read()?);
+    while let Some(e) = next.take() {
+        if let Event::Key(k) = e
+            && k.kind != KeyEventKind::Release
+        {
+            flow = picker.key(k);
+        }
+        if matches!(flow, Flow::Go) && event::poll(Duration::ZERO)? {
+            next = Some(event::read()?);
+        }
+    }
+    Ok(flow)
+}
+
 /// The chosen command, or None when the user aborted or nothing matched.
 pub fn run(args: &PickArgs, dir: &Path) -> io::Result<Option<String>> {
     let cwd = match &args.cwd {
@@ -52,19 +69,7 @@ pub fn run(args: &PickArgs, dir: &Path) -> io::Result<Option<String>> {
         let (lines, cursor) = picker.lines(rows, cols);
         tty.draw(&lines, cursor)?;
 
-        // Block for one event, then take everything already queued: fast typing costs one rank.
-        let mut flow = Flow::Go;
-        let mut next = Some(event::read()?);
-        while let Some(e) = next.take() {
-            if let Event::Key(k) = e
-                && k.kind != KeyEventKind::Release
-            {
-                flow = picker.key(k);
-            }
-            if matches!(flow, Flow::Go) && event::poll(Duration::ZERO)? {
-                next = Some(event::read()?);
-            }
-        }
+        let flow = next_flow(&mut picker)?;
         match flow {
             Flow::Go => {}
             // `tty` drops here: the terminal is back before the caller prints the command.

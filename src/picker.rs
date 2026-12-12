@@ -225,6 +225,56 @@ fn cell_width(c: char) -> usize {
     shown(c).width().unwrap_or(0)
 }
 
+/// One character of the query as it shows.
+struct Cell {
+    ch: char,
+    start: usize,
+    width: usize,
+}
+
+/// The query as cells, its total width in columns, and the column of the cursor.
+fn query_cells(q: &LineEditor) -> (Vec<Cell>, usize, usize) {
+    let mut cells = Vec::new();
+    let mut col = 0;
+    let mut cursor_col = 0;
+    for (i, c) in q.as_str().char_indices() {
+        if i == q.cursor() {
+            cursor_col = col;
+        }
+        let width = cell_width(c);
+        cells.push(Cell {
+            ch: shown(c),
+            start: col,
+            width,
+        });
+        col += width;
+    }
+    if q.cursor() == q.as_str().len() {
+        cursor_col = col;
+    }
+    (cells, col, cursor_col)
+}
+
+/// The first column to show: `scroll` itself while the cursor cell (`need` columns from
+/// `cursor_col`) fits in `avail`, else just far enough to bring it in. The blank cell after
+/// the text always counts, so leaving the end does not shift the text.
+fn scroll_to_cursor(
+    scroll: usize,
+    cursor_col: usize,
+    need: usize,
+    total: usize,
+    avail: usize,
+) -> usize {
+    let scroll = scroll.min((total + 1).max(cursor_col + need).saturating_sub(avail));
+    if cursor_col < scroll {
+        cursor_col
+    } else if cursor_col + need > scroll + avail {
+        cursor_col + need - avail
+    } else {
+        scroll
+    }
+}
+
 /// What shows of the query in `avail` columns, and the column of the cursor inside them.
 /// `scroll` is the first column shown. It moves only when the cursor would leave the view,
 /// so the text holds still while you move inside it.
@@ -232,43 +282,25 @@ fn query_view(q: &LineEditor, scroll: &mut usize, avail: usize) -> (String, usiz
     if avail == 0 {
         return (String::new(), 0);
     }
-    let mut cells = Vec::new(); // (shown char, first column, width)
-    let mut col = 0;
-    let mut cursor_col = 0;
-    for (i, c) in q.as_str().char_indices() {
-        if i == q.cursor() {
-            cursor_col = col;
-        }
-        cells.push((shown(c), col, cell_width(c)));
-        col += cell_width(c);
-    }
-    if q.cursor() == q.as_str().len() {
-        cursor_col = col;
-    }
+    let (cells, total, cursor_col) = query_cells(q);
     // The cursor sits on a cell, or on the blank after the text: at least one column.
     let need = cells
         .iter()
-        .find(|&&(_, start, _)| start == cursor_col)
-        .map_or(1, |&(_, _, w)| w.max(1));
-    // The blank cell after the text always counts, so leaving the end does not shift the text.
-    *scroll = (*scroll).min((col + 1).max(cursor_col + need).saturating_sub(avail));
-    if cursor_col < *scroll {
-        *scroll = cursor_col;
-    } else if cursor_col + need > *scroll + avail {
-        *scroll = cursor_col + need - avail;
-    }
+        .find(|c| c.start == cursor_col)
+        .map_or(1, |c| c.width.max(1));
+    *scroll = scroll_to_cursor(*scroll, cursor_col, need, total, avail);
     let (mut out, mut at) = (String::new(), *scroll);
-    for (c, start, w) in cells {
-        if start < *scroll {
+    for cell in cells {
+        if cell.start < *scroll {
             continue;
         }
-        if start + w > *scroll + avail {
+        if cell.start + cell.width > *scroll + avail {
             break;
         }
         // A wide char cut by the left edge leaves its column blank.
-        out.extend(std::iter::repeat_n(' ', start - at));
-        out.push(c);
-        at = start + w;
+        out.extend(std::iter::repeat_n(' ', cell.start - at));
+        out.push(cell.ch);
+        at = cell.start + cell.width;
     }
     (out, cursor_col - *scroll)
 }
