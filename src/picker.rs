@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
-use crate::item::{self, META_WIDTH};
+use crate::item::{self, AGE_WIDTH};
 use crate::rank::{Folded, Params, Ranked, Scope, fold, rank_folded};
 use crate::record::Record;
 
@@ -163,14 +163,14 @@ impl<'a> Picker<'a> {
     /// One result: marker, command (left), age and dir (right, dim). Exactly `usable`
     /// columns wide so the selected row's background reaches the edge.
     fn row(&self, r: &Ranked, selected: bool, usable: usize) -> String {
-        let meta_fits = usable >= 2 + 12 + 1 + META_WIDTH;
-        let cmd_w = usable.saturating_sub(2 + if meta_fits { META_WIDTH + 1 } else { 0 });
+        let (cmd_w, dir_w) = columns(usable);
         let cmd = fit(r.cand.cmd, cmd_w);
-        let meta = if meta_fits {
-            let m = item::meta(r, self.now, &self.home);
-            format!(" {DIM}{}{RESET}", fit(&m, META_WIDTH))
-        } else {
-            String::new()
+        let meta = match dir_w {
+            Some(dir_w) => {
+                let m = item::meta(r, self.now, &self.home, dir_w);
+                format!(" {DIM}{}{RESET}", fit(&m, AGE_WIDTH + 1 + dir_w))
+            }
+            None => String::new(),
         };
         if selected {
             // Same colors as fzf's default dark theme: bg+ 236, fg+ 254, pointer 161.
@@ -179,6 +179,18 @@ impl<'a> Picker<'a> {
         } else {
             format!("  {cmd}{meta}")
         }
+    }
+}
+
+/// Widths of the command and, if there is room, the directory column in a row `usable` columns
+/// wide. The row is the pointer (2), the command, a space, then the meta. The directory takes
+/// a third of the row, but the command keeps at least 12 columns, or the meta goes.
+fn columns(usable: usize) -> (usize, Option<usize>) {
+    let dir_w = item::dir_width(usable);
+    let meta_w = AGE_WIDTH + 1 + dir_w;
+    match usable.checked_sub(2 + 1 + meta_w) {
+        Some(cmd_w) if cmd_w >= 12 => (cmd_w, Some(dir_w)),
+        _ => (usable.saturating_sub(2), None),
     }
 }
 
@@ -396,6 +408,60 @@ mod tests {
             assert!(!f.contains(|c: char| c.is_control()));
         }
         assert_eq!(clip("a\nb", 10).0, "a↵b");
+    }
+
+    /// Bug caught: the directory column pushes a row past the terminal edge at some width, or
+    /// squeezes the command below 12 columns instead of dropping the meta.
+    #[test]
+    fn the_columns_fill_the_row_and_the_command_keeps_priority() {
+        for usable in 1..=300 {
+            match columns(usable) {
+                (cmd_w, Some(dir_w)) => {
+                    assert!(cmd_w >= 12, "{usable}: command {cmd_w} columns");
+                    assert_eq!(2 + cmd_w + 1 + AGE_WIDTH + 1 + dir_w, usable);
+                }
+                (cmd_w, None) => assert_eq!(cmd_w, usable.saturating_sub(2)),
+            }
+        }
+    }
+
+    /// Bug caught: a deep path, wide characters or an imported row (empty meta) make a row
+    /// wider or narrower than the area at some terminal width.
+    #[test]
+    fn every_row_is_exactly_the_usable_width_at_every_terminal_width() {
+        let deep = "/h/日本語/とても長いディレクトリ名/さらに長い/tmp.m5numpwuo0";
+        let records = vec![
+            Record {
+                ts: NOW - 5,
+                cwd: deep,
+                cmd: "echo 日本語 🦀 \x1b[31m end",
+            },
+            Record {
+                ts: 0,
+                cwd: "",
+                cmd: "imported line",
+            },
+        ];
+        let strip = |l: &str| {
+            let mut out = String::new();
+            let mut chars = l.chars();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' {
+                    chars.by_ref().find(|c| c.is_ascii_alphabetic());
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        for cols in 4..=220 {
+            let mut p = picker(records.clone(), "/", "");
+            let (lines, _) = p.lines(6, cols);
+            for line in &lines[2..4] {
+                let width = UnicodeWidthStr::width(strip(line).as_str());
+                assert_eq!(width, cols - 1, "{cols} columns: {line:?}");
+            }
+        }
     }
 
     /// Bug caught: the selected row or the scroll window ends up off screen.

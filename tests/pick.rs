@@ -332,7 +332,7 @@ fn an_escape_in_a_command_never_reaches_the_screen_and_comes_back_untouched() {
 /// tears the area.
 #[test]
 fn no_row_wraps_in_a_narrow_terminal_or_with_wide_characters() {
-    for cols in [20u16, 60] {
+    for cols in [20u16, 37, 60, 120] {
         let (_tmp, dir) = history();
         let mut r = Run::start(&dir, &["--cwd", "/w/a", "--query", "e"], 30, cols, 0);
         r.frame();

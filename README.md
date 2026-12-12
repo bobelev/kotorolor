@@ -37,6 +37,12 @@ kotorolor import            # reads ~/.bash_history
 | Enter | Put the command on the line (you still press Enter to run it). |
 | Esc, Ctrl+C, Ctrl+G | Leave the line as it was. |
 
+Each row shows the command, then the age and directory of its latest run, dim. The directory
+column is a third of the row (16 to 60 columns). A longer path shrinks its leading
+directories to one letter, outermost first and only as many as needed, and the last two stay
+whole. A command with no known time or directory (imported) shows nothing there. On a narrow
+terminal the command keeps at least 12 columns and the age and directory go.
+
 The query takes fzf syntax: `'exact` `^prefix` `suffix$` `!negate`.
 
 Modes:
