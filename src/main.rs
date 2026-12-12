@@ -12,9 +12,9 @@ use kotorolor::search::{self, SearchArgs};
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// History file [default: $XDG_DATA_HOME/kotorolor/history]
-    #[arg(long, env = "KOTOROLOR_FILE", global = true)]
-    file: Option<std::path::PathBuf>,
+    /// History directory [default: $XDG_DATA_HOME/kotorolor]
+    #[arg(long, env = "KOTOROLOR_DIR", global = true)]
+    dir: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -32,23 +32,23 @@ enum Command {
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
-    let file = match cli.file {
-        Some(file) => file,
+    let dir = match cli.dir {
+        Some(dir) => dir,
         None => record::default_path()?,
     };
     match cli.command {
         Command::Search(args) => {
-            search::run(&args, &file, &mut BufWriter::new(io::stdout().lock()))?;
+            search::run(&args, &dir, &mut BufWriter::new(io::stdout().lock()))?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Init(args) => {
             print!(
                 "{}",
-                init::render(args.shell, &file, &std::env::current_exe()?)
+                init::render(args.shell, &dir, &std::env::current_exe()?)
             );
             Ok(ExitCode::SUCCESS)
         }
-        Command::Pick(args) => match pick::run(&args, &file, &std::env::current_exe()?)? {
+        Command::Pick(args) => match pick::run(&args, &dir, &std::env::current_exe()?)? {
             Some(cmd) => {
                 println!("{cmd}");
                 Ok(ExitCode::SUCCESS)
@@ -56,7 +56,7 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
             None => Ok(ExitCode::FAILURE),
         },
         Command::Import(args) => {
-            let done = import::run(&args, &file)?;
+            let done = import::run(&args, &dir)?;
             println!(
                 "imported {}, already there {}",
                 done.added, done.already_there

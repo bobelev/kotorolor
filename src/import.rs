@@ -1,4 +1,5 @@
-//! `kotorolor import`: copy a bash history file into ours. Running it twice adds nothing.
+//! `kotorolor import`: copy a bash history file into ours, as a file of its own in the history
+//! directory. Running it twice adds nothing.
 
 use std::collections::HashMap;
 use std::fs::{DirBuilder, OpenOptions};
@@ -47,10 +48,10 @@ pub fn parse_history(text: &str) -> Vec<(i64, &str)> {
     found
 }
 
-/// Appends what the history file does not hold yet. Counts duplicates, so ten `ls` lines
+/// Appends what the history does not hold yet (in any of its files). Counts duplicates, so ten `ls` lines
 /// import as ten records once, and a rerun (or a rerun after a crash half way) adds the
 /// difference only.
-pub fn run(args: &ImportArgs, file: &Path) -> io::Result<Imported> {
+pub fn run(args: &ImportArgs, dir: &Path) -> io::Result<Imported> {
     let source = match &args.path {
         Some(path) => path.clone(),
         None => {
@@ -62,20 +63,18 @@ pub fn run(args: &ImportArgs, file: &Path) -> io::Result<Imported> {
     // shortcut: bytes that are not UTF-8 turn into U+FFFD instead of being kept.
     let text = String::from_utf8_lossy(&std::fs::read(&source)?).into_owned();
 
-    let existing = record::read(file)?;
+    let existing = record::read(dir)?;
     let mut unclaimed: HashMap<Record, usize> = HashMap::new();
     for r in record::parse(&existing) {
         *unclaimed.entry(r).or_default() += 1;
     }
 
-    if let Some(dir) = file.parent() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let mut out = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(file)?;
+        .open(dir.join("import"))?;
     let mut result = Imported {
         added: 0,
         already_there: 0,
@@ -88,7 +87,7 @@ pub fn run(args: &ImportArgs, file: &Path) -> io::Result<Imported> {
                 result.already_there += 1;
             }
             _ => {
-                // One write per record: with O_APPEND that keeps it whole next to live shells.
+                // One write per record, so a kill mid-import leaves whole records and at most a cut tail.
                 out.write_all(&record::encode(ts, "", cmd))?;
                 result.added += 1;
             }

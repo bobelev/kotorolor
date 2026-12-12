@@ -21,11 +21,11 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub fn render(shell: Shell, history_file: &Path, bin: &Path) -> String {
+pub fn render(shell: Shell, history_dir: &Path, bin: &Path) -> String {
     let quote = |p: &Path| sh_quote(&p.to_string_lossy());
     match shell {
         Shell::Bash => BASH
-            .replace("@DEFAULT_FILE@", &quote(history_file))
+            .replace("@DEFAULT_DIR@", &quote(history_dir))
             .replace("@BIN@", &quote(bin)),
     }
 }

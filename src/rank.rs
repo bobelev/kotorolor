@@ -110,7 +110,7 @@ pub struct Candidate<'a> {
     /// Time and directory of the most recent run.
     pub last_ts: i64,
     pub last_cwd: &'a str,
-    /// File position of the most recent run. Breaks ties: later wins.
+    /// Position of the most recent run in the records. Breaks ties: later wins.
     last_idx: usize,
     pub count: u32,
     /// Fewest steps up from the current directory to a directory this command ran in.
@@ -178,7 +178,7 @@ fn fold<'a>(records: &[Record<'a>], cwd: &Path, mode: Mode) -> Vec<Candidate<'a>
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        // Imports append at the end of the file with ts 0, so file order is not time order.
+        // Imports have ts 0 and files are read in name order, so position is not time order.
         if (r.ts, idx) > (c.last_ts, c.last_idx) {
             (c.last_ts, c.last_cwd, c.last_idx) = (r.ts, r.cwd, idx);
         }

@@ -23,7 +23,8 @@
 # so if the next line is one bash drops, the edited text gets recorded. Both need a real
 # preexec (a DEBUG trap) to fix, and the user who needs that is the one who set erasedups.
 
-__ktr_file=${KOTOROLOR_FILE:-@DEFAULT_FILE@}
+__ktr_dir=${KOTOROLOR_DIR:-@DEFAULT_DIR@}
+__ktr_file=
 __ktr_bin=@BIN@
 __ktr_seen=0
 __ktr_erase=
@@ -31,14 +32,10 @@ __ktr_last=
 __ktr_cmd=
 __ktr_warned=
 
-# Record: <unix_ts> TAB <cwd> TAB <command> NUL. One printf, one append.
-# shortcut: bash's printf writes once per newline in the record and once per stdio buffer, so
-# two shells that append at the same instant can tear a record that has a newline or is
-# longer than the buffer. Measured on macOS, 8 shells in a tight loop: clean up to 1000
-# bytes, torn at 1500, and a 220 byte record with 10 newlines tore 80% of the time. (glibc
-# was not measured, its buffer is probably 4 KB.) A torn write shows up as one garbled row
-# and can swallow its neighbour. Later records still parse. Fix with a lock or a writer
-# process if torn records show up in real use.
+# Record: <unix_ts> TAB <cwd> TAB <command> NUL, appended to this shell's own file. Bash's
+# printf writes once per newline and once per stdio buffer, so two shells sharing a file
+# would tear each other's multi-line or long records. Each shell owns its file, so appends
+# never interleave and need no lock.
 # Bash older than 5.3 runs this in a subshell, so it warns after every command, not once.
 __ktr_append() {
   printf '%(%s)T\t%s\t%s\0' -1 "$PWD" "$1" 2>/dev/null >> "$__ktr_file" && return 0
@@ -90,10 +87,10 @@ __ktr_precmd() {
   return $rc
 }
 
-# Ctrl+R: pick a command, put it on the line. Same file as recording, whatever the env says now.
+# Ctrl+R: pick a command, put it on the line. Same directory as recording, whatever the env says now.
 __ktr_widget() {
   local out
-  out=$("$__ktr_bin" pick --file "$__ktr_file" --cwd "$PWD" --query "$READLINE_LINE") || return 0
+  out=$("$__ktr_bin" pick --dir "$__ktr_dir" --cwd "$PWD" --query "$READLINE_LINE") || return 0
   READLINE_LINE=$out
   # Past the end: readline clamps it to the end, so there is no byte versus character count to get wrong.
   READLINE_POINT=0x7fffffff
@@ -102,12 +99,15 @@ __ktr_widget() {
 __ktr_install() {
   # PS0 and ${var@a} need bash 4.4. Older shells get no recording and no errors.
   ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || return 0
+  # One name per shell, made once so the hot path runs no external command. The pid keeps
+  # it unique; the shell's start time (-2) keeps a recycled pid from reusing an old file,
+  # and keeps the name the same if the profile loads us twice. Not in bash 3.2, whose
+  # printf has no %(...)T, hence after the version check.
+  printf -v __ktr_file '%s/%s.%(%s)T.%s' "$__ktr_dir" "${HOSTNAME:-host}" -2 "$$"
   [[ $- == *i* ]] || return 0
 
-  if [[ ! -e $__ktr_file && $__ktr_file == */* ]]; then
-    # Once, at first start. The history holds every command and path you type.
-    (umask 077 && mkdir -p -- "${__ktr_file%/*}" && : >> "$__ktr_file")
-  fi
+  # The history holds every command and path you type: private dir, private file.
+  (umask 077 && { [[ -d $__ktr_dir ]] || mkdir -p -- "$__ktr_dir"; } && : >> "$__ktr_file")
 
   # Ours first in PS0: whoever else owns PS0 (starship) keeps working behind it.
   [[ $PS0 == *__ktr_ps0* ]] || PS0=$__ktr_ps0_expr$PS0

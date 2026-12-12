@@ -35,12 +35,12 @@ pub fn now() -> i64 {
 }
 
 /// Items are NUL-terminated, which is what fzf --read0 wants: commands may hold newlines.
-pub fn run(args: &SearchArgs, file: &Path, out: &mut impl Write) -> io::Result<()> {
+pub fn run(args: &SearchArgs, dir: &Path, out: &mut impl Write) -> io::Result<()> {
     let cwd = match &args.cwd {
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
     };
-    let bytes = record::read(file)?;
+    let bytes = record::read(dir)?;
     let records = record::parse(&bytes);
     let query = args.query.join(" ");
     let now = now();

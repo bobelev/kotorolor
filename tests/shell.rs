@@ -5,6 +5,7 @@
 //! fork form that bash older than 5.3 uses (KOTOROLOR_NO_FUNSUB). Remote hosts run the
 //! second one.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,18 +17,23 @@ use common::{BIN, Opts, PROMPT, Pty, bash, both, has_funsub, quit, stored};
 
 // ---------------------------------------------------------------- concurrency
 
-/// Bug caught: shells appending at once lose records or splice them together. Single-line
-/// records below the stdio buffer (1 KB on macOS) must stay whole. Longer or multi-line
-/// records can tear, see the shortcut in shell/kotorolor.bash.
+/// Bug caught: shells appending at once tear or splice records. Bash's printf writes once
+/// per newline and once per stdio buffer, so a multi-line or long record is not one write.
 #[test]
 fn eight_shells_appending_at_once_keep_every_record_whole() {
     const SHELLS: usize = 8;
     const RUNS: usize = 300;
-    for size in [100usize, 800] {
+    // (width, lines): a short line, a record past any stdio buffer, and a multi-line one
+    // (219 bytes, 10 newlines) that tore 80% of the time on macOS.
+    let mut torn = Vec::new();
+    for (width, lines) in [(100usize, 1usize), (5000, 1), (19, 11)] {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("history");
+        let history = dir.path().join("history");
+        std::fs::create_dir(&history).unwrap();
         let script = r#"eval "$("$KTR_BIN" init bash)"
-            payload=$(printf '%*s' "$SIZE" '' | tr ' ' "$ID")
+            line=$(printf '%*s' "$WIDTH" '' | tr ' ' "$ID")
+            payload=$line
+            for ((l = 1; l < NLINES; l++)); do payload+=$'\n'$line; done
             for ((i = 0; i < RUNS; i++)); do __ktr_append "$payload"; done"#
             .replace("RUNS", &RUNS.to_string());
         let children: Vec<_> = (0..SHELLS)
@@ -38,8 +44,9 @@ fn eight_shells_appending_at_once_keep_every_record_whole() {
                     .args(["-c", &script])
                     .current_dir(cwd)
                     .env("KTR_BIN", BIN)
-                    .env("KOTOROLOR_FILE", &file)
-                    .env("SIZE", size.to_string())
+                    .env("KOTOROLOR_DIR", &history)
+                    .env("WIDTH", width.to_string())
+                    .env("NLINES", lines.to_string())
                     .env("ID", char::from(b'a' + n as u8).to_string())
                     .spawn()
                     .unwrap()
@@ -49,21 +56,27 @@ fn eight_shells_appending_at_once_keep_every_record_whole() {
             assert!(child.wait().unwrap().success());
         }
 
-        let records = stored(&file);
-        assert_eq!(records.len(), SHELLS * RUNS, "size {size}: records lost");
-        for (_, cwd, cmd) in &records {
+        let records = stored(&history);
+        let whole = |cwd: &str, cmd: &str| {
             let id = cmd.chars().next().unwrap();
-            assert_eq!(cmd.len(), size, "size {size}: wrong length, record torn");
-            assert!(
-                cmd.chars().all(|c| c == id),
-                "size {size}: two shells mixed in one record"
-            );
-            assert!(
-                cwd.ends_with(&format!("/w{}", id as u8 - b'a')),
-                "size {size}: cwd {cwd} does not match shell {id}"
-            );
+            let line = id.to_string().repeat(width);
+            cwd.ends_with(&format!("/w{}", id as u8 - b'a'))
+                && cmd.split('\n').count() == lines
+                && cmd.split('\n').all(|l| l == line)
+        };
+        let intact = records
+            .iter()
+            .filter(|(_, cwd, cmd)| whole(cwd, cmd))
+            .count();
+        if (records.len(), intact) != (SHELLS * RUNS, SHELLS * RUNS) {
+            torn.push(format!(
+                "{lines} lines of {width}: {} records parsed, {intact} intact, {} written",
+                records.len(),
+                SHELLS * RUNS
+            ));
         }
     }
+    assert!(torn.is_empty(), "torn records:\n{}", torn.join("\n"));
 }
 
 // ----------------------------------------------------------------------- pty
@@ -84,7 +97,7 @@ fn records_the_command_with_directory_and_time() {
             ..Opts::default()
         });
         s.run("echo one");
-        let rows = stored(&s.file);
+        let rows = stored(&s.dir);
         assert_eq!(rows.len(), 1, "fork={fork}: {rows:?}");
         let (ts, cwd, cmd) = &rows[0];
         assert_eq!((cwd.as_str(), cmd.as_str()), (s.cwd().as_str(), "echo one"));
@@ -262,9 +275,7 @@ fn unwritable_history_warns_and_the_shell_keeps_working() {
             fork,
             ..Opts::default()
         });
-        s.run(&format!(
-            "KOTOROLOR_FILE={dir_as_file:?}; __ktr_file=$KOTOROLOR_FILE"
-        ));
+        s.run(&format!("__ktr_file={dir_as_file:?}"));
         let first = s.run("echo alive");
         assert!(
             first.contains("alive") && first.contains("cannot write"),
@@ -279,6 +290,23 @@ fn unwritable_history_warns_and_the_shell_keeps_working() {
             "fork={fork}: {second}"
         );
     });
+}
+
+/// Bug caught: the history (every command and path you typed) is readable by other users,
+/// because the directory or the shell's own file came up with a loose mode.
+#[test]
+fn first_start_makes_a_private_directory_and_file() {
+    let fresh = tempfile::tempdir().unwrap();
+    let dir = fresh.path().join("a/b/kotorolor");
+    let _s = Pty::start(&Opts {
+        env: &[("KOTOROLOR_DIR", dir.to_str().unwrap())],
+        ..Opts::default()
+    });
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(files.len(), 1, "one file per shell start: {files:?}");
+    assert_eq!(mode(&files[0].as_ref().unwrap().path()), 0o600);
 }
 
 // ---------------------------------------------------------- old and odd shells
@@ -323,7 +351,7 @@ fn init_is_harmless_in_a_bash_older_than_4_4() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let file = home.path().join("history");
+    let dir = home.path().join("history");
     let rc = home.path().join("rc");
     std::fs::write(
         &rc,
@@ -335,7 +363,7 @@ fn init_is_harmless_in_a_bash_older_than_4_4() {
         .env("HOME", home.path())
         .env("TERM", "dumb")
         .env("KTR_BIN", BIN)
-        .env("KOTOROLOR_FILE", &file)
+        .env("KOTOROLOR_DIR", &dir)
         .env_remove("PROMPT_COMMAND");
     let mut p = spawn_command(cmd, Some(10_000)).unwrap();
     p.exp_string(PROMPT).unwrap();
@@ -345,7 +373,7 @@ fn init_is_harmless_in_a_bash_older_than_4_4() {
         out.contains("[][]"),
         "hooks were installed in bash {version}: {out}"
     );
-    assert!(!file.exists(), "nothing should record in bash {version}");
+    assert!(!dir.exists(), "nothing should record in bash {version}");
     quit(&mut p);
 }
 
@@ -358,7 +386,7 @@ fn init_survives_awkward_paths() {
     let out = Command::new(BIN)
         .args(["init", "bash"])
         .env("XDG_DATA_HOME", &weird)
-        .env_remove("KOTOROLOR_FILE")
+        .env_remove("KOTOROLOR_DIR")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -366,7 +394,7 @@ fn init_survives_awkward_paths() {
     let echoed = bash()
         .args([
             "-c",
-            "eval \"$1\"; printf %s \"$__ktr_file\"",
+            "eval \"$1\"; printf %s \"$__ktr_dir\"",
             "bash",
             &script,
         ])
@@ -374,6 +402,6 @@ fn init_survives_awkward_paths() {
         .unwrap();
     assert_eq!(
         String::from_utf8(echoed.stdout).unwrap(),
-        format!("{}/kotorolor/history", weird.display())
+        format!("{}/kotorolor", weird.display())
     );
 }

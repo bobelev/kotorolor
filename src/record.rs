@@ -1,13 +1,16 @@
-//! The history file is an append-only stream of records:
+//! A history file is an append-only stream of records:
 //!
 //! ```text
 //! <unix_ts> TAB <cwd> TAB <command> NUL
 //! ```
 //!
-//! shell/kotorolor.bash appends them with one printf. Many shells write the
-//! same file, so readers must survive a record that is half written or torn.
+//! The history is a directory. shell/kotorolor.bash appends records with one printf to a
+//! file of its own (one per shell), and `import` writes its own file too, so no two
+//! writers share a file. A shell may be mid-record while a reader reads, so each file can
+//! end in a half written record.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::{env, io};
 
 /// One command, borrowed from the file bytes.
@@ -43,25 +46,55 @@ pub fn encode(ts: i64, cwd: &str, cmd: &str) -> Vec<u8> {
     format!("{ts}\t{cwd}\t{cmd}\0").into_bytes()
 }
 
-/// $XDG_DATA_HOME/kotorolor/history, else ~/.local/share/kotorolor/history.
+/// $XDG_DATA_HOME/kotorolor, else ~/.local/share/kotorolor.
 pub fn default_path() -> io::Result<PathBuf> {
     let data_home = match env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {
             let home = env::var_os("HOME").filter(|v| !v.is_empty());
-            let home = home.ok_or_else(|| io::Error::other("HOME is not set, pass --file"))?;
+            let home = home.ok_or_else(|| io::Error::other("HOME is not set, pass --dir"))?;
             PathBuf::from(home).join(".local/share")
         }
     };
-    Ok(data_home.join("kotorolor/history"))
+    Ok(data_home.join("kotorolor"))
 }
 
-/// A missing file is an empty history (nothing recorded yet), not an error.
-pub fn read(path: &std::path::Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        other => other,
+/// Every regular file in the history directory, name order, as one byte stream. A missing
+/// directory is an empty history (nothing recorded yet), not an error.
+///
+/// Each file is cut after its last NUL: the rest is a record its shell is still writing,
+/// and glued to the next file's first record it would make one bogus command.
+///
+/// shortcut: one file per shell start, none ever removed, and every search reads them all.
+/// Measured on macOS (release build, warm cache): 2000 small files read in 30 ms, against
+/// 0.13 ms for the same 2.9 MB in one file. That is 15 us a file, mostly open() and close().
+/// Compact old files into one when search gets slow.
+pub fn read(dir: &Path) -> io::Result<Vec<u8>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
     }
+    // read_dir order is arbitrary, and ties in rank() break by position.
+    files.sort_unstable();
+    let mut all = Vec::new();
+    for path in files {
+        let mut bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed between listing and reading, say by a future compaction.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        bytes.truncate(bytes.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1));
+        all.extend_from_slice(&bytes);
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -112,21 +145,18 @@ mod tests {
         assert_eq!(cmds(&bytes), ["first", "last"]);
     }
 
-    /// Bug caught: two shells writing at once can tear a record (writer A's head, writer
-    /// B's whole record, writer A's tail). The torn junk may show up, but every record
-    /// after it must still parse.
+    /// Bug caught: a shell is mid-record in its file while we read. Glued onto the next
+    /// file's first record, that fragment would show up as one bogus command. A stray
+    /// directory must not fail the whole read either.
     #[test]
-    fn torn_write_does_not_poison_later_records() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"10\t/a\tA-head ");
-        bytes.extend_from_slice(&encode(11, "/b", "B-whole"));
-        bytes.extend_from_slice(b"A-tail\0");
-        bytes.extend_from_slice(&encode(12, "/c", "after"));
-        let found = cmds(&bytes);
-        assert_eq!(found.last(), Some(&"after"));
-        assert!(
-            !found.contains(&"A-tail"),
-            "a fragment without fields is not a record"
-        );
+    fn read_cuts_each_file_after_its_last_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = encode(1, "/a", "a-whole");
+        a.extend_from_slice(b"2\t/a\ta-half wri");
+        std::fs::write(dir.path().join("a"), a).unwrap();
+        std::fs::write(dir.path().join("b"), encode(3, "/b", "b-whole")).unwrap();
+        std::fs::write(dir.path().join("c"), b"4\t/c\tno nul at all").unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        assert_eq!(cmds(&read(dir.path()).unwrap()), ["a-whole", "b-whole"]);
     }
 }

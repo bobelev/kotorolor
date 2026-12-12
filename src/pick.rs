@@ -36,12 +36,12 @@ fn prompt(mode: Mode) -> String {
 }
 
 /// What fzf runs to fill the list. It substitutes the query for {q}, already quoted.
-pub fn search_command(exe: &Path, file: &Path, cwd: &Path, params: &Params, mode: Mode) -> String {
+pub fn search_command(exe: &Path, dir: &Path, cwd: &Path, params: &Params, mode: Mode) -> String {
     let fixed = [
         exe.to_string_lossy(),
         "search".into(),
-        "--file".into(),
-        file.to_string_lossy(),
+        "--dir".into(),
+        dir.to_string_lossy(),
         "--cwd".into(),
         cwd.to_string_lossy(),
     ];
@@ -65,8 +65,8 @@ fn by_prompt(arm: impl Fn(Mode) -> String) -> String {
     format!("case \"$FZF_PROMPT\" in {} esac", arms.join(" "))
 }
 
-fn fzf_args(args: &PickArgs, file: &Path, cwd: &Path, exe: &Path) -> Vec<String> {
-    let search = |mode| search_command(exe, file, cwd, &args.params, mode);
+fn fzf_args(args: &PickArgs, dir: &Path, cwd: &Path, exe: &Path) -> Vec<String> {
+    let search = |mode| search_command(exe, dir, cwd, &args.params, mode);
     let reload = by_prompt(|m| format!("exec {}", search(m)));
     // The switch prints the actions fzf runs next. Their {q} must reach fzf unexpanded, so
     // it is escaped here: fzf expands placeholders in this command line first.
@@ -91,7 +91,7 @@ fn fzf_args(args: &PickArgs, file: &Path, cwd: &Path, exe: &Path) -> Vec<String>
 }
 
 /// The chosen command, or None when the user aborted or nothing matched.
-pub fn run(args: &PickArgs, file: &Path, exe: &Path) -> io::Result<Option<String>> {
+pub fn run(args: &PickArgs, dir: &Path, exe: &Path) -> io::Result<Option<String>> {
     let cwd = match &args.cwd {
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
@@ -103,7 +103,7 @@ pub fn run(args: &PickArgs, file: &Path, exe: &Path) -> io::Result<Option<String
         _ => look.to_owned(),
     };
     let out = Command::new("fzf")
-        .args(fzf_args(args, file, &cwd, exe))
+        .args(fzf_args(args, dir, &cwd, exe))
         .env("FZF_DEFAULT_OPTS", opts)
         // POSIX sh runs fzf's reload and transform commands, whatever the login shell is.
         .env("SHELL", "/bin/sh")

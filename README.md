@@ -64,13 +64,13 @@ Every one is a flag and an env var. A flag beats its env var. The picker forward
 | `--w-freq` | `KOTOROLOR_W_FREQ` | `0.1` | Weight of how often it ran |
 | `--max-typos` | `KOTOROLOR_MAX_TYPOS` | `0` | Typos tolerated per query word (0 is like fzf) |
 | `--limit` | `KOTOROLOR_LIMIT` | `1000` | Rows `search` prints |
-| `--file` | `KOTOROLOR_FILE` | `$XDG_DATA_HOME/kotorolor/history` | History file (falls back to `~/.local/share`) |
+| `--dir` | `KOTOROLOR_DIR` | `$XDG_DATA_HOME/kotorolor` | History directory (falls back to `~/.local/share`) |
 | | `KOTOROLOR_NO_FUNSUB` | unset | Set to 1 to force the fork form of the hook, as bash older than 5.3 uses |
 
 The picker is a child process, so it sees only exported variables. To A/B live, run
-`export KOTOROLOR_W_DIR=0` and press Ctrl+R again. The next picker reads it. `KOTOROLOR_FILE`
-is read when the integration loads, and recording and the picker then share that file for the
-life of the shell.
+`export KOTOROLOR_W_DIR=0` and press Ctrl+R again. The next picker reads it. `KOTOROLOR_DIR`
+is read when the integration loads, and recording and the picker then share that directory
+for the life of the shell.
 
 The look of the picker is `--layout=reverse --height=45% --no-multi-line`, placed before your
 `FZF_DEFAULT_OPTS`, so yours win.
@@ -90,7 +90,9 @@ fff. The directory step count is a port of fff's `calculate_distance_penalty`.
 
 ## How it works
 
-The history is one append-only file. Each record is
+The history is a directory of append-only files, one per shell (named
+`host.start-time.pid`, made when the shell starts), plus `import` for imported lines. A shell
+appends only to its own file, so appends never interleave. Each record is
 
 ```text
 <unix_ts> TAB <cwd> TAB <command> NUL
@@ -106,13 +108,14 @@ history entry at each prompt and records when it changed. That costs a history c
 prompt, so it only runs when `erasedups` is in `HISTCONTROL`.
 
 Our PS0 piece goes first and our prompt hook goes last, so a prompt tool that owns either
-keeps working. The file is mode 0600 in a 0700 directory. Search and import are Rust. A
-reader skips malformed records and an unfinished last record.
+keeps working. The files are mode 0600 in a 0700 directory. Search and import are Rust. A
+reader reads every file, skips malformed records, and drops the unfinished tail of each
+file (a shell may be mid-write).
 
 ## Numbers
 
 Measured on this Mac (bash 5.3.9, release build), against a copy of a real 52,841 line
-history (15,141 unique commands, 3.2 MB as records), 60 runs each after 5 warmups. The
+history (15,141 unique commands, 3.2 MB as records, in one file), 60 runs each after 5 warmups. The
 `enriched` file is the same commands with random directories (240) and times, since a
 bash_history copy has neither.
 
@@ -151,16 +154,15 @@ Hook cost in bash 5.3 (2000 calls): the whole PS0 expansion 0.37 ms, the prompt 
 
 ## Known limits
 
-- **Torn records.** Bash's `printf` writes once per newline in the record and once per
-  stdio buffer. Two shells that append at the same instant can tear a record that holds a
-  newline or is longer than the buffer. Measured with 8 shells in a tight loop on macOS:
-  clean up to 1000 bytes, torn at 1500, and a 220 byte record with 10 newlines tore in 80%
-  of writes. glibc was not measured. Normal typing does not hit it. A torn write shows up as
-  one garbled row and can swallow its neighbour. Later records still parse.
+- **One file per shell start.** Nothing removes old files, and every search reads all of
+  them. On this Mac (release build, warm cache), 2000 files holding 52,843 records read in
+  30 ms, against 0.13 ms for the same records in one file. That is 15 us a file, mostly
+  `open()` and `close()`. Every picker keystroke runs a search, so each one takes 47 ms
+  against 19 ms. Compact old files into one if that grows slow.
 - **erasedups.** An immediate repeat of the last command is not recorded. If you recall a
   history entry, edit it, move off it without running it, and then submit a line bash drops,
   the edited text gets recorded.
-- **Import twins.** Import skips a line only if the file holds the same time, empty
+- **Import twins.** Import skips a line only if the history holds the same time, empty
   directory and text. A rerun after the shell recorded the same command live adds a
   directory-less twin of it.
 - **Unwritable history.** Bash 5.3 warns once. Older bash warns after every command.

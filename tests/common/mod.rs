@@ -10,9 +10,10 @@ use tempfile::TempDir;
 pub const BIN: &str = env!("CARGO_BIN_EXE_kotorolor");
 pub const PROMPT: &str = "READY> ";
 
-/// (ts, cwd, command) of every record in the file, read with the real parser.
-pub fn stored(file: &Path) -> Vec<(i64, String, String)> {
-    let bytes = std::fs::read(file).unwrap();
+/// (ts, cwd, command) of every record in the history directory, read with the real reader
+/// and parser.
+pub fn stored(dir: &Path) -> Vec<(i64, String, String)> {
+    let bytes = record::read(dir).unwrap();
     record::parse(&bytes)
         .iter()
         .map(|r| (r.ts, r.cwd.to_owned(), r.cmd.to_owned()))
@@ -23,7 +24,7 @@ pub fn stored(file: &Path) -> Vec<(i64, String, String)> {
 pub fn bash() -> Command {
     let mut cmd = Command::new("bash");
     cmd.env_remove("KOTOROLOR_NO_FUNSUB")
-        .env_remove("KOTOROLOR_FILE");
+        .env_remove("KOTOROLOR_DIR");
     cmd
 }
 
@@ -44,13 +45,16 @@ pub struct Opts<'a> {
 pub struct Pty {
     pub p: PtySession,
     pub home: TempDir,
-    pub file: PathBuf,
+    /// The history directory. The shell writes its own file in it.
+    pub dir: PathBuf,
 }
 
 impl Pty {
     pub fn start(o: &Opts) -> Pty {
         let home = tempfile::tempdir().unwrap();
-        let file = home.path().join("history");
+        let dir = home.path().join("history");
+        // As after the first start: the empty-PATH test has no mkdir to make it.
+        std::fs::create_dir(&dir).unwrap();
         let rc = home.path().join("rc");
         std::fs::write(
             &rc,
@@ -69,14 +73,14 @@ impl Pty {
             .env("TERM", o.term.unwrap_or("dumb"))
             .env("INPUTRC", "/dev/null")
             .env("KTR_BIN", BIN)
-            .env("KOTOROLOR_FILE", &file);
+            .env("KOTOROLOR_DIR", &dir);
         cmd.envs(o.env.iter().copied());
         if o.fork {
             cmd.env("KOTOROLOR_NO_FUNSUB", "1");
         }
         let mut p = spawn_command(cmd, Some(10_000)).unwrap();
         p.exp_string(PROMPT).unwrap();
-        Pty { p, home, file }
+        Pty { p, home, dir }
     }
 
     /// Sends keys without a newline. rexpect buffers them until flushed.
@@ -91,12 +95,13 @@ impl Pty {
         self.p.exp_string(PROMPT).unwrap()
     }
 
-    /// Appends records the way another shell would.
+    /// Appends records the way another shell would, to a file of its own.
     pub fn seed(&self, records: &[(i64, &str, &str)]) {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(&self.file)
+            .create(true)
+            .open(self.dir.join("seed"))
             .unwrap();
         for (ts, cwd, cmd) in records {
             file.write_all(&record::encode(*ts, cwd, cmd)).unwrap();
@@ -104,7 +109,7 @@ impl Pty {
     }
 
     pub fn cmds(&self) -> Vec<String> {
-        stored(&self.file).into_iter().map(|r| r.2).collect()
+        stored(&self.dir).into_iter().map(|r| r.2).collect()
     }
 
     pub fn cwd(&self) -> String {
