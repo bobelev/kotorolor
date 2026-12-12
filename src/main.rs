@@ -2,6 +2,7 @@ use std::io::{self, BufWriter};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use kotorolor::import::{self, ImportArgs};
 use kotorolor::record;
 use kotorolor::search::{self, SearchArgs};
 
@@ -20,6 +21,8 @@ struct Cli {
 enum Command {
     /// Rank the history for a directory and a query
     Search(SearchArgs),
+    /// Copy a bash history file into the kotorolor history (safe to rerun)
+    Import(ImportArgs),
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
@@ -30,6 +33,14 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
     match cli.command {
         Command::Search(args) => {
             search::run(&args, &file, &mut BufWriter::new(io::stdout().lock()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Import(args) => {
+            let done = import::run(&args, &file)?;
+            println!(
+                "imported {}, already there {}",
+                done.added, done.already_there
+            );
             Ok(ExitCode::SUCCESS)
         }
     }

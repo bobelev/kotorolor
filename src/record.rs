@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::{env, io};
 
 /// One command, borrowed from the file bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Record<'a> {
     /// Unix seconds. 0 means imported without a timestamp (oldest).
     pub ts: i64,
