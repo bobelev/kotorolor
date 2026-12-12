@@ -63,6 +63,7 @@ same ones, so `KOTOROLOR_W_DIR=0 kotorolor pick` and `kotorolor pick --w-dir 0` 
 | `--w-dir` | `KOTOROLOR_W_DIR` | `0.5` | Weight of directory proximity (dir mode only) |
 | `--w-recency` | `KOTOROLOR_W_RECENCY` | `0.3` | Weight of recency |
 | `--w-freq` | `KOTOROLOR_W_FREQ` | `0.1` | Weight of how often it ran |
+| `--w-import-recency` | `KOTOROLOR_W_IMPORT_RECENCY` | `0.1` | Weight of recency for imported lines with no time (by their place in the import) |
 | `--w-boundary` | `KOTOROLOR_W_BOUNDARY` | `0.15` | Weight of a query word that starts a word of the command |
 | `--max-typos` | `KOTOROLOR_MAX_TYPOS` | `0` | Typos tolerated per query word (0 is like fzf) |
 | `--limit` | `KOTOROLOR_LIMIT` | `1000` | Rows `search` prints |
@@ -78,18 +79,26 @@ The picker is a list under the cursor, 45% of the screen high (at least 5 rows),
 prompt on top. It has no look knobs.
 
 ```text
-score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
-              + w_boundary * boundary
+score = fuzzy + max(w_recency * recency, w_import_recency * import_pos)
+      + w_dir * proximity + w_freq * frequency + w_boundary * boundary
 
 fuzzy      0..1  query score divided by the score of the query matching itself (0 if no query)
 proximity  0..1  1 / (1 + steps up from your directory to the command's directory)
 recency    0..1  0.5 ^ (age / 7 days), 0 for imported lines without a time
+import_pos 0..1  imported lines without a time: place of the newest one among all imported
+                 lines (the last line is 1), 0 for a command never imported that way
 frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
 boundary   0..1  share of the query's words that start a word of the command
 ```
 
 Fuzzy has no weight, so the other weights are relative to it. Repeats of one command fold
 into one row, and edge whitespace does not make a new one ("vim x" and "vim x " are one).
+
+Bash appends history in the order it ran, so an imported line without a time still says
+which commands are newer: its place in the import stands in for time. `--w-import-recency`
+is worth less than `--w-recency` (0.1 against 0.3), so the newest imported line counts as much
+as a live run 11 days old, and a run from this week (0.15 or more) beats every import. A
+command with live and imported runs takes the larger of the two terms, not the sum.
 
 The boundary term exists because the matcher scores `-m` the same in `git commit -m` and in
 `globex-main` (36 of 56 for both), so the run count alone decided. A query word counts when

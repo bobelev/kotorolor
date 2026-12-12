@@ -8,12 +8,13 @@ use kotorolor::record::encode;
 use tempfile::TempDir;
 
 const CWD: &str = "/work/proj/mod-a";
-const KNOBS: [&str; 8] = [
+const KNOBS: [&str; 9] = [
     "KOTOROLOR_MODE",
     "KOTOROLOR_W_DIR",
     "KOTOROLOR_W_RECENCY",
     "KOTOROLOR_W_FREQ",
     "KOTOROLOR_W_BOUNDARY",
+    "KOTOROLOR_W_IMPORT_RECENCY",
     "KOTOROLOR_MAX_TYPOS",
     "KOTOROLOR_DIR",
     "KOTOROLOR_LIMIT",
@@ -144,6 +145,34 @@ fn w_boundary_by_flag_and_env() {
     assert_eq!(
         first(&[], &[("KOTOROLOR_W_BOUNDARY", "0")]).as_deref(),
         Some(login),
+        "env"
+    );
+}
+
+/// Bug caught: the import recency weight is not wired to its flag or env var. The newest
+/// imported line is worth 0.1 by default, which beats a run from 20 days ago (about 0.04).
+#[test]
+fn w_import_recency_by_flag_and_env() {
+    let (_tmp, dir) = history(&[
+        (0, "", "old import"),
+        (0, "", "new import"),
+        (now() - 20 * 86_400, "/elsewhere", "run 20 days ago"),
+    ]);
+    let first = |args: &[&str], env: &[(&str, &str)]| {
+        let mut all = vec!["--mode", "global"];
+        all.extend_from_slice(args);
+        cmds(&dir, &all, env).into_iter().next()
+    };
+    assert_eq!(first(&[], &[]).as_deref(), Some("new import"), "default");
+    let live = Some("run 20 days ago");
+    assert_eq!(
+        first(&["--w-import-recency", "0"], &[]).as_deref(),
+        live,
+        "flag"
+    );
+    assert_eq!(
+        first(&[], &[("KOTOROLOR_W_IMPORT_RECENCY", "0")]).as_deref(),
+        live,
         "env"
     );
 }

@@ -2,12 +2,17 @@
 //! caller owns the clock ("now") and the tests need no files.
 //!
 //! ```text
-//! score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
+//! score = fuzzy + recency_term + w_dir * proximity + w_freq * frequency
 //!               + w_boundary * boundary
+//!
+//! recency_term = max(w_recency * recency, w_import_recency * import_pos)
 //!
 //! fuzzy      0..1  query score / score of the query matching itself, 0 for an empty query
 //! proximity  0..1  1 / (1 + steps_up), Dir mode only, 0 when the command's dir is unknown
 //! recency    0..1  0.5 ^ (age / 7 days), 0 for imported commands without a timestamp
+//! import_pos 0..1  for a command imported without a time: where its newest imported line
+//!                  sits among all imported lines (the last one is 1). Bash appends history
+//!                  in the order it ran, so position stands in for time. 0 if never imported
 //! frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
 //! boundary   0..1  share of the query's atoms that start a word of the command
 //! ```
@@ -96,6 +101,16 @@ pub struct Params {
         allow_negative_numbers = true
     )]
     pub w_freq: f64,
+    /// Weight of recency for imported lines that have no time: the newest imported line counts
+    /// as much as this, the oldest as nothing. Below --w-recency, so a command run this week
+    /// still beats any import
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_IMPORT_RECENCY",
+        default_value_t = Params::default().w_import_recency,
+        allow_negative_numbers = true
+    )]
+    pub w_import_recency: f64,
     /// Weight of a query atom that starts a word of the command ("-m" in "git commit -m", not
     /// in "globex-main")
     #[arg(
@@ -119,6 +134,7 @@ impl Default for Params {
             w_dir: 0.5,
             w_recency: 0.3,
             w_freq: 0.1,
+            w_import_recency: 0.1,
             w_boundary: 0.15,
             max_typos: 0,
         }
@@ -135,6 +151,9 @@ pub struct Candidate<'a> {
     /// Position of the most recent run in the records. Breaks ties: later wins.
     last_idx: usize,
     pub count: u32,
+    /// Where the newest imported line of this command sits among all imported lines, 0..1. 0
+    /// when it was never imported without a time.
+    pub imported: f64,
     /// Fewest steps up from the current directory to a directory this command ran in.
     /// None when it never ran with a known directory.
     pub up: Option<u32>,
@@ -191,7 +210,16 @@ pub struct Folded<'a> {
 /// One row per distinct command. In Here scope only runs in scope count.
 pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> {
     let mut by_cmd: HashMap<&str, Candidate> = HashMap::new();
+    // Counted over every record, whatever the scope, so a position does not move with the mode.
+    let imports = records.iter().filter(|r| r.ts <= 0).count();
+    let mut import_no = 0;
     for (idx, r) in records.iter().enumerate() {
+        let imported = if r.ts <= 0 {
+            import_no += 1;
+            import_no as f64 / imports as f64
+        } else {
+            0.0
+        };
         // Bash keeps trailing spaces as typed, so "vim x" and "vim x " are one command.
         // shortcut: a command that ends in an escaped space (`echo a\ `) loses it. Keep the
         // text as typed (and fold on the trim) if anyone runs one.
@@ -209,9 +237,11 @@ pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> 
             last_cwd: r.cwd,
             last_idx: idx,
             count: 0,
+            imported: 0.0,
             up: None,
         });
         c.count += 1;
+        c.imported = c.imported.max(imported);
         c.up = match (c.up, up) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -342,9 +372,11 @@ pub fn rank_folded<'a>(
             } else {
                 0.0
             };
+            let recent = (params.w_recency * recency(cand.last_ts, now))
+                .max(params.w_import_recency * cand.imported);
             let score = fuzzy
+                + recent
                 + params.w_dir * proximity(params.mode, cand.up)
-                + params.w_recency * recency(cand.last_ts, now)
                 + params.w_freq * frequency(cand.count)
                 + params.w_boundary * boundary(&atoms, cand.cmd);
             Ranked {
@@ -380,6 +412,7 @@ mod tests {
             w_recency,
             w_freq,
             w_boundary: 0.0,
+            w_import_recency: 0.0,
             max_typos: 0,
         }
     }
@@ -652,6 +685,7 @@ mod tests {
         };
         let off = Params {
             w_boundary: 0.0,
+            w_import_recency: 0.0,
             ..global
         };
         assert_eq!(commit_at(&off), Some(5), "frequency alone: last of six");
@@ -687,6 +721,57 @@ mod tests {
         ] {
             assert_eq!(share(query, cmd), want, "{query:?} in {cmd:?}");
         }
+    }
+
+    /// Bug caught: imported lines all tie at recency 0 so the order they were typed in is
+    /// lost, or the position counts live records too and shifts with them.
+    #[test]
+    fn imported_lines_rank_by_their_place_among_the_imports() {
+        let records = [
+            rec(0, "", "first"),
+            rec(NOW - 10, "/a", "live"),
+            rec(0, "", "middle"),
+            rec(0, "", "last"),
+        ];
+        let params = Params {
+            w_import_recency: 1.0,
+            ..only(Mode::Global, 0.0, 0.0, 0.0)
+        };
+        let ranked = rank(&records, CWD, "", &params, NOW);
+        assert_eq!(order(&ranked), ["last", "middle", "first", "live"]);
+        let pos: Vec<f64> = ranked.iter().map(|r| r.cand.imported).collect();
+        assert_eq!(pos, [1.0, 2.0 / 3.0, 1.0 / 3.0, 0.0]);
+    }
+
+    /// Bug caught: an import outranks a command run this week. With the defaults the newest
+    /// imported line is worth 0.1 and a run exactly a week old 0.15.
+    #[test]
+    fn a_run_from_this_week_beats_every_import_by_default() {
+        let records = [
+            rec(NOW - 7 * 86_400, "/a", "week old"),
+            rec(0, "", "old import"),
+            rec(0, "", "new import"),
+        ];
+        let global = Params {
+            mode: Mode::Global,
+            ..Params::default()
+        };
+        let ranked = rank(&records, CWD, "", &global, NOW);
+        assert_eq!(order(&ranked), ["week old", "new import", "old import"]);
+    }
+
+    /// Bug caught: a command run live and also imported counts both recencies instead of the
+    /// better one.
+    #[test]
+    fn live_and_imported_recency_take_the_larger_not_the_sum() {
+        let records = [rec(NOW - 7 * 86_400, "/a", "x"), rec(0, "", "x")];
+        let params = Params {
+            w_import_recency: 0.8,
+            ..only(Mode::Global, 0.0, 1.0, 0.0)
+        };
+        let score = rank(&records, CWD, "", &params, NOW)[0].score;
+        // The import (position 1.0 x 0.8) beats the live run (0.5 x 1.0).
+        assert!((score - 0.8).abs() < 1e-9, "{score}");
     }
 
     /// Bug caught: a better fuzzy match must outrank a worse one when nothing else differs.
