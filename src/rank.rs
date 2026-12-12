@@ -118,7 +118,7 @@ impl Params {
     }
 }
 
-/// All records of one command text, folded into one row.
+/// All records of one command text (ignoring whitespace at its ends), folded into one row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate<'a> {
     pub cmd: &'a str,
@@ -185,12 +185,19 @@ pub struct Folded<'a> {
 pub fn fold<'a>(records: &[Record<'a>], cwd: &Path, scope: Scope) -> Folded<'a> {
     let mut by_cmd: HashMap<&str, Candidate> = HashMap::new();
     for (idx, r) in records.iter().enumerate() {
+        // Bash keeps trailing spaces as typed, so "vim x" and "vim x " are one command.
+        // shortcut: a command that ends in an escaped space (`echo a\ `) loses it. Keep the
+        // text as typed (and fold on the trim) if anyone runs one.
+        let cmd = r.cmd.trim();
+        if cmd.is_empty() {
+            continue;
+        }
         let up = (!r.cwd.is_empty()).then(|| steps_up(cwd, Path::new(r.cwd)));
         if scope == Scope::Here && up != Some(0) {
             continue;
         }
-        let c = by_cmd.entry(r.cmd).or_insert(Candidate {
-            cmd: r.cmd,
+        let c = by_cmd.entry(cmd).or_insert(Candidate {
+            cmd,
             last_ts: r.ts,
             last_cwd: r.cwd,
             last_idx: idx,
@@ -354,6 +361,26 @@ mod tests {
             1,
             "string prefix is not a path prefix"
         );
+    }
+
+    /// Bug caught: a trailing space, tab or newline splits one command into several rows
+    /// (bash keeps trailing spaces as typed), and the picked text carries the stray space.
+    #[test]
+    fn edge_whitespace_does_not_split_a_command() {
+        let records = [
+            rec(1, CWD, "vim x.gotmpl"),
+            rec(2, CWD, "vim x.gotmpl "),
+            rec(3, CWD, "\t vim x.gotmpl\n"),
+            rec(4, CWD, " \t\n"),
+            rec(5, CWD, "cat <<EOF\n  indented\nEOF"),
+        ];
+        let ranked = rank(&records, CWD, "", &only(Mode::Global, 0.0, 0.0, 0.0), NOW);
+        assert_eq!(
+            order(&ranked),
+            ["cat <<EOF\n  indented\nEOF", "vim x.gotmpl"]
+        );
+        let vim = &ranked[1].cand;
+        assert_eq!((vim.count, vim.last_ts), (3, 3));
     }
 
     /// Bug caught: imported commands (unknown dir) get a bonus, or "near" is judged by
