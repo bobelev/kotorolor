@@ -1,0 +1,434 @@
+//! Ranking: records + cwd + query + params in, ordered candidates out. No I/O, so the
+//! caller owns the clock ("now") and the tests need no files.
+//!
+//! ```text
+//! score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
+//!
+//! fuzzy      0..1  query score / score of the query matching itself, 0 for an empty query
+//! proximity  0..1  1 / (1 + steps_up), Dir mode only, 0 when the command's dir is unknown
+//! recency    0..1  0.5 ^ (age / 7 days), 0 for imported commands without a timestamp
+//! frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
+//! ```
+//!
+//! Fuzzy has no weight: the other weights are relative to it.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use clap::ValueEnum;
+use neo_frizbee::{Config, Matcher, Pattern, SortStrategy};
+
+use crate::record::Record;
+
+const RECENCY_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
+/// A command run this many times counts as fully frequent.
+const FREQUENCY_SATURATION: f64 = 100.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Mode {
+    /// Boost commands run in or near the current directory
+    Dir,
+    /// No directory signal: fuzzy match, recency and frequency only
+    Global,
+    /// Only commands run in the current directory or below
+    Here,
+}
+
+/// Every field is a flag and an env var, so the ranking can be tuned live.
+#[derive(Debug, Clone, Copy, PartialEq, clap::Args)]
+pub struct Params {
+    #[arg(long, env = "KOTOROLOR_MODE", value_enum, default_value_t = Mode::Dir)]
+    pub mode: Mode,
+    /// Weight of directory proximity (Dir mode only)
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_DIR",
+        default_value_t = 0.5,
+        allow_negative_numbers = true
+    )]
+    pub w_dir: f64,
+    /// Weight of recency (half-life 7 days)
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_RECENCY",
+        default_value_t = 0.3,
+        allow_negative_numbers = true
+    )]
+    pub w_recency: f64,
+    /// Weight of how often the command ran
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_FREQ",
+        default_value_t = 0.1,
+        allow_negative_numbers = true
+    )]
+    pub w_freq: f64,
+    /// Typos the fuzzy match tolerates per query word
+    #[arg(long, env = "KOTOROLOR_MAX_TYPOS", default_value_t = 0)]
+    pub max_typos: u16,
+}
+
+/// All records of one command text, folded into one row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate<'a> {
+    pub cmd: &'a str,
+    /// Time and directory of the most recent run.
+    pub last_ts: i64,
+    pub last_cwd: &'a str,
+    /// File position of the most recent run. Breaks ties: later wins.
+    last_idx: usize,
+    pub count: u32,
+    /// Fewest steps up from the current directory to a directory this command ran in.
+    /// None when it never ran with a known directory.
+    pub up: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ranked<'a> {
+    pub cand: Candidate<'a>,
+    pub score: f64,
+}
+
+/// Steps up from `cwd` to the nearest ancestor it shares with `dir`.
+/// A directory at or below `cwd` is 0, a parent or sibling is 1, a cousin is 2.
+///
+/// Port of fff's calculate_distance_penalty (MIT, dmtrKovalenko/fff,
+/// crates/fff-core/src/path_utils.rs). fff takes a file and calls .parent() first. Both
+/// arguments here are directories already.
+pub fn steps_up(cwd: &Path, dir: &Path) -> u32 {
+    let shared = cwd
+        .components()
+        .zip(dir.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (cwd.components().count() - shared) as u32
+}
+
+fn recency(ts: i64, now: i64) -> f64 {
+    if ts <= 0 {
+        return 0.0;
+    }
+    0.5_f64.powf((now - ts).max(0) as f64 / RECENCY_HALF_LIFE_SECS)
+}
+
+fn frequency(count: u32) -> f64 {
+    ((count as f64).ln_1p() / FREQUENCY_SATURATION.ln_1p()).min(1.0)
+}
+
+fn proximity(mode: Mode, up: Option<u32>) -> f64 {
+    match (mode, up) {
+        (Mode::Dir, Some(up)) => 1.0 / (1.0 + up as f64),
+        _ => 0.0,
+    }
+}
+
+/// One row per distinct command. In Here mode only runs in scope count.
+fn fold<'a>(records: &[Record<'a>], cwd: &Path, mode: Mode) -> Vec<Candidate<'a>> {
+    let mut by_cmd: HashMap<&str, Candidate> = HashMap::new();
+    for (idx, r) in records.iter().enumerate() {
+        let up = (!r.cwd.is_empty()).then(|| steps_up(cwd, Path::new(r.cwd)));
+        if mode == Mode::Here && up != Some(0) {
+            continue;
+        }
+        let c = by_cmd.entry(r.cmd).or_insert(Candidate {
+            cmd: r.cmd,
+            last_ts: r.ts,
+            last_cwd: r.cwd,
+            last_idx: idx,
+            count: 0,
+            up: None,
+        });
+        c.count += 1;
+        c.up = match (c.up, up) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Imports append at the end of the file with ts 0, so file order is not time order.
+        if (r.ts, idx) > (c.last_ts, c.last_idx) {
+            (c.last_ts, c.last_cwd, c.last_idx) = (r.ts, r.cwd, idx);
+        }
+    }
+    by_cmd.into_values().collect()
+}
+
+/// What a perfect hit scores: each positive atom matched against itself.
+fn fuzzy_ceiling(patterns: &[Pattern], config: &Config) -> f64 {
+    let ideal = |p: &Pattern| {
+        let mut m = Matcher::from_patterns(std::slice::from_ref(p), config);
+        m.match_one(&p.needle, 0).map_or(0, |hit| hit.score)
+    };
+    patterns
+        .iter()
+        .filter(|p| !p.negated)
+        .map(ideal)
+        .map(f64::from)
+        .sum()
+}
+
+/// Candidates that match the query, best first. Query atoms are fzf-style
+/// (`'exact` `^prefix` `suffix$` `!negate`).
+pub fn rank<'a>(
+    records: &[Record<'a>],
+    cwd: &str,
+    query: &str,
+    params: &Params,
+    now: i64,
+) -> Vec<Ranked<'a>> {
+    let cands = fold(records, Path::new(cwd), params.mode);
+
+    let patterns = Pattern::parse_query(query);
+    let config = Config::default()
+        .max_typos(Some(params.max_typos))
+        .sort(SortStrategy::Unsorted);
+    let ceiling = fuzzy_ceiling(&patterns, &config);
+    // With no atoms the matcher passes every candidate through with score 0.
+    let haystacks: Vec<&str> = cands.iter().map(|c| c.cmd).collect();
+    let hits = Matcher::from_patterns(&patterns, &config).match_list(&haystacks);
+
+    let mut ranked: Vec<Ranked> = hits
+        .iter()
+        .map(|hit| {
+            let cand = &cands[hit.index as usize];
+            let fuzzy = if ceiling > 0.0 {
+                (f64::from(hit.score) / ceiling).min(1.0)
+            } else {
+                0.0
+            };
+            let score = fuzzy
+                + params.w_dir * proximity(params.mode, cand.up)
+                + params.w_recency * recency(cand.last_ts, now)
+                + params.w_freq * frequency(cand.count);
+            Ranked {
+                cand: cand.clone(),
+                score,
+            }
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(b.cand.last_idx.cmp(&a.cand.last_idx))
+    });
+    ranked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+    const CWD: &str = "/home/u/D/x/terraform-modules/mod-a";
+
+    fn rec<'a>(ts: i64, cwd: &'a str, cmd: &'a str) -> Record<'a> {
+        Record { ts, cwd, cmd }
+    }
+
+    /// Isolates one signal: every other weight is zero.
+    fn only(mode: Mode, w_dir: f64, w_recency: f64, w_freq: f64) -> Params {
+        Params {
+            mode,
+            w_dir,
+            w_recency,
+            w_freq,
+            max_typos: 0,
+        }
+    }
+
+    fn order<'a>(ranked: &[Ranked<'a>]) -> Vec<&'a str> {
+        ranked.iter().map(|r| r.cand.cmd).collect()
+    }
+
+    #[test]
+    fn steps_up_counts_components_below_the_shared_ancestor() {
+        let cwd = Path::new(CWD);
+        let steps = |dir: &str| steps_up(cwd, Path::new(dir));
+        assert_eq!(steps(CWD), 0);
+        assert_eq!(
+            steps("/home/u/D/x/terraform-modules/mod-a/sub/deeper"),
+            0,
+            "below cwd"
+        );
+        assert_eq!(steps("/home/u/D/x/terraform-modules"), 1, "parent");
+        assert_eq!(steps("/home/u/D/x/terraform-modules/mod-b"), 1, "sibling");
+        assert_eq!(steps("/home/u/D/x"), 2, "grandparent");
+        assert_eq!(steps("/home/u/D/x/other/deep"), 2, "cousin");
+        assert_eq!(steps("/var/log"), 6, "unrelated, only / shared");
+        assert_eq!(
+            steps("/home/u/D/x/terraform-modules/mod-a2"),
+            1,
+            "string prefix is not a path prefix"
+        );
+    }
+
+    /// Bug caught: imported commands (unknown dir) get a bonus, or "near" is judged by
+    /// string prefix so mod-a2 counts as inside mod-a.
+    #[test]
+    fn dir_mode_orders_same_then_near_then_far_then_unknown() {
+        let t = NOW - 100;
+        // Best first in the file, so the later-first tie-break cannot fake the order.
+        let records = [
+            rec(t, CWD, "same"),
+            rec(t, "/home/u/D/x/terraform-modules/mod-a/sub", "below"),
+            rec(t, "/home/u/D/x/terraform-modules", "parent"),
+            rec(
+                t,
+                "/home/u/D/x/terraform-modules/mod-a2",
+                "string-prefix sibling",
+            ),
+            rec(t, "/var/log", "far"),
+            rec(0, "", "imported"),
+        ];
+        let ranked = rank(&records, CWD, "", &only(Mode::Dir, 1.0, 0.0, 0.0), NOW);
+        // Ties (same/below, parent/sibling) break by file order, later first.
+        assert_eq!(
+            order(&ranked),
+            [
+                "below",
+                "same",
+                "string-prefix sibling",
+                "parent",
+                "far",
+                "imported"
+            ]
+        );
+    }
+
+    /// Bug caught: Global mode leaks a directory signal (or ignores recency and frequency).
+    #[test]
+    fn global_mode_uses_only_recency_and_frequency() {
+        let records = [
+            rec(NOW - 90 * 86400, CWD, "near but old"),
+            rec(NOW - 60, "/var/log", "far but fresh"),
+        ];
+        let heavy_dir = only(Mode::Global, 100.0, 1.0, 0.0);
+        let ranked = rank(&records, CWD, "", &heavy_dir, NOW);
+        assert_eq!(order(&ranked), ["far but fresh", "near but old"]);
+
+        let freq = [
+            rec(NOW - 10, "/a", "once"),
+            rec(NOW - 20, "/b", "thrice"),
+            rec(NOW - 30, "/b", "thrice"),
+            rec(NOW - 40, "/b", "thrice"),
+        ];
+        let ranked = rank(&freq, CWD, "", &only(Mode::Global, 0.0, 0.0, 1.0), NOW);
+        assert_eq!(order(&ranked), ["thrice", "once"]);
+    }
+
+    /// Bug caught: Here mode lets outside commands in, or counts outside runs of an
+    /// in-scope command.
+    #[test]
+    fn here_mode_keeps_only_cwd_and_below_and_counts_only_those_runs() {
+        let records = [
+            rec(1, "/home/u/D/x/terraform-modules", "parent"),
+            rec(2, "/home/u/D/x/terraform-modules/mod-b", "sibling"),
+            rec(3, "", "imported"),
+            rec(4, "/elsewhere", "plan"),
+            rec(5, "/elsewhere", "plan"),
+            rec(6, CWD, "plan"),
+            rec(7, "/home/u/D/x/terraform-modules/mod-a/sub", "below"),
+        ];
+        let ranked = rank(&records, CWD, "", &only(Mode::Here, 0.0, 0.0, 0.0), NOW);
+        assert_eq!(order(&ranked), ["below", "plan"]);
+        let plan = ranked.iter().find(|r| r.cand.cmd == "plan").unwrap();
+        assert_eq!(plan.cand.count, 1);
+    }
+
+    /// Bug caught: duplicates listed twice, or the "last run" taken from file order
+    /// instead of time, or proximity taken from the wrong run.
+    #[test]
+    fn repeats_fold_into_one_row_with_latest_run_and_nearest_dir() {
+        let records = [
+            rec(500, "/far/away", "make"),
+            rec(900, "/home/u/D/x/terraform-modules", "make"),
+            rec(100, CWD, "make"),
+        ];
+        let ranked = rank(&records, CWD, "", &only(Mode::Dir, 1.0, 0.0, 0.0), NOW);
+        assert_eq!(ranked.len(), 1);
+        let c = &ranked[0].cand;
+        assert_eq!(
+            (c.count, c.last_ts, c.last_cwd, c.up),
+            (3, 900, "/home/u/D/x/terraform-modules", Some(0))
+        );
+    }
+
+    /// Bug caught: imports (appended last, ts 0) rank as the newest because file order is
+    /// used as time.
+    #[test]
+    fn imported_commands_are_the_oldest_even_when_appended_last() {
+        let records = [
+            rec(NOW - 86400 * 30, "/a", "month old"),
+            rec(0, "", "imported"),
+        ];
+        let ranked = rank(&records, CWD, "", &only(Mode::Global, 0.0, 1.0, 0.0), NOW);
+        assert_eq!(order(&ranked), ["month old", "imported"]);
+    }
+
+    /// Bug caught: non-matching commands survive a query, or proximity cannot break a
+    /// tie between equally good matches.
+    #[test]
+    fn query_filters_and_proximity_breaks_ties() {
+        let records = [
+            rec(10, CWD, "tf plan -a"),
+            rec(20, "/var/log", "tf plan -b"),
+            rec(30, CWD, "echo unrelated"),
+        ];
+        let ranked = rank(&records, CWD, "plan", &only(Mode::Dir, 1.0, 0.0, 0.0), NOW);
+        assert_eq!(order(&ranked), ["tf plan -a", "tf plan -b"]);
+        let flipped = rank(
+            &records,
+            CWD,
+            "plan",
+            &only(Mode::Global, 1.0, 0.0, 0.0),
+            NOW,
+        );
+        assert_eq!(
+            order(&flipped),
+            ["tf plan -b", "tf plan -a"],
+            "equal fuzzy: later file position wins"
+        );
+    }
+
+    /// Bug caught: the query is matched as one literal string, so fzf atoms do nothing.
+    #[test]
+    fn fzf_atoms_work() {
+        let records = [
+            rec(1, "", "git status"),
+            rec(2, "", "git push origin"),
+            rec(3, "", "legit status"),
+            rec(4, "", "echo git"),
+        ];
+        let p = only(Mode::Global, 0.0, 0.0, 0.0);
+        let run = |q: &str| {
+            let mut found = order(&rank(&records, CWD, q, &p, NOW));
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(run("^git !push"), ["git status"]);
+        assert_eq!(run("'status"), ["git status", "legit status"]);
+        assert_eq!(run("git$"), ["echo git"]);
+        assert_eq!(run("!git"), Vec::<&str>::new());
+    }
+
+    /// Bug caught: max_typos is not passed to the matcher.
+    #[test]
+    fn max_typos_lets_a_misspelled_query_match() {
+        let records = [rec(1, "", "terraform plan")];
+        let mut p = only(Mode::Global, 0.0, 0.0, 0.0);
+        assert!(rank(&records, CWD, "terrafrom", &p, NOW).is_empty());
+        p.max_typos = 2;
+        assert_eq!(
+            order(&rank(&records, CWD, "terrafrom", &p, NOW)),
+            ["terraform plan"]
+        );
+    }
+
+    /// Bug caught: a better fuzzy match must outrank a worse one when nothing else differs.
+    #[test]
+    fn tighter_match_scores_higher() {
+        let records = [rec(1, "", "xx t x f x"), rec(2, "", "tf apply")];
+        let ranked = rank(&records, CWD, "tf", &only(Mode::Global, 0.0, 0.0, 0.0), NOW);
+        assert_eq!(order(&ranked), ["tf apply", "xx t x f x"]);
+        assert!(ranked[0].score > ranked[1].score);
+        assert!(ranked[0].score <= 1.0);
+    }
+}
