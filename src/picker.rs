@@ -225,26 +225,16 @@ fn fit(s: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
     use unicode_width::UnicodeWidthStr;
 
     const NOW: i64 = 1_800_000_000;
-
-    fn params() -> Params {
-        #[derive(Parser)]
-        struct W {
-            #[command(flatten)]
-            p: Params,
-        }
-        W::parse_from(["x"]).p
-    }
 
     fn picker<'a>(records: Vec<Record<'a>>, cwd: &str, query: &str) -> Picker<'a> {
         Picker::new(
             records,
             cwd.into(),
             "/h".into(),
-            params(),
+            Params::default(),
             query.into(),
             NOW,
         )

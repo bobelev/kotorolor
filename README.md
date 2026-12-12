@@ -63,6 +63,7 @@ same ones, so `KOTOROLOR_W_DIR=0 kotorolor pick` and `kotorolor pick --w-dir 0` 
 | `--w-dir` | `KOTOROLOR_W_DIR` | `0.5` | Weight of directory proximity (dir mode only) |
 | `--w-recency` | `KOTOROLOR_W_RECENCY` | `0.3` | Weight of recency |
 | `--w-freq` | `KOTOROLOR_W_FREQ` | `0.1` | Weight of how often it ran |
+| `--w-boundary` | `KOTOROLOR_W_BOUNDARY` | `0.15` | Weight of a query word that starts a word of the command |
 | `--max-typos` | `KOTOROLOR_MAX_TYPOS` | `0` | Typos tolerated per query word (0 is like fzf) |
 | `--limit` | `KOTOROLOR_LIMIT` | `1000` | Rows `search` prints |
 | `--dir` | `KOTOROLOR_DIR` | `$XDG_DATA_HOME/kotorolor` | History directory (falls back to `~/.local/share`) |
@@ -78,15 +79,24 @@ prompt on top. It has no look knobs.
 
 ```text
 score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
+              + w_boundary * boundary
 
 fuzzy      0..1  query score divided by the score of the query matching itself (0 if no query)
 proximity  0..1  1 / (1 + steps up from your directory to the command's directory)
 recency    0..1  0.5 ^ (age / 7 days), 0 for imported lines without a time
 frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
+boundary   0..1  share of the query's words that start a word of the command
 ```
 
 Fuzzy has no weight, so the other weights are relative to it. Repeats of one command fold
-into one row. Matching is [neo_frizbee](https://github.com/saghen/frizbee), the matcher in
+into one row, and edge whitespace does not make a new one ("vim x" and "vim x " are one).
+
+The boundary term exists because the matcher scores `-m` the same in `git commit -m` and in
+`globex-main` (36 of 56 for both), so the run count alone decided. A query word counts when
+the command has a word (after whitespace) that begins with it, matched as typed, with smart
+case. A word that matches only with gaps never counts. At 0.15 it outweighs the whole
+frequency range (`--w-freq` 0.1), so a word start beats a mid-word hit however often the
+other one ran. Matching is [neo_frizbee](https://github.com/saghen/frizbee), the matcher in
 fff. The directory step count is a port of fff's `calculate_distance_penalty`.
 
 ## How it works

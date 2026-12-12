@@ -8,11 +8,12 @@ use kotorolor::record::encode;
 use tempfile::TempDir;
 
 const CWD: &str = "/work/proj/mod-a";
-const KNOBS: [&str; 7] = [
+const KNOBS: [&str; 8] = [
     "KOTOROLOR_MODE",
     "KOTOROLOR_W_DIR",
     "KOTOROLOR_W_RECENCY",
     "KOTOROLOR_W_FREQ",
+    "KOTOROLOR_W_BOUNDARY",
     "KOTOROLOR_MAX_TYPOS",
     "KOTOROLOR_DIR",
     "KOTOROLOR_LIMIT",
@@ -117,6 +118,34 @@ fn here_mode_by_flag_and_env_lists_only_the_cwd() {
     let (_tmp, dir) = three_way();
     assert_eq!(cmds(&dir, &["--mode", "here"], &[]), ["near-old"]);
     assert_eq!(cmds(&dir, &[], &[("KOTOROLOR_MODE", "here")]), ["near-old"]);
+}
+
+/// Bug caught: the boundary weight is not wired to its flag or env var. "-m" ties between
+/// the two commands for the matcher, and the frequent one wins unless the bonus is on.
+#[test]
+fn w_boundary_by_flag_and_env() {
+    let t = now();
+    let mut records = vec![(t - 10, "/elsewhere", "git commit -m 'x'")];
+    records.extend((0..30).map(|i| (t - 100 + i, "/elsewhere", "login --profile globex-main")));
+    let (_tmp, dir) = history(&records);
+    let first = |args: &[&str], env: &[(&str, &str)]| {
+        let mut all = vec!["--mode", "global"];
+        all.extend_from_slice(args);
+        all.extend(["--", "-m"]);
+        cmds(&dir, &all, env).into_iter().next()
+    };
+    let (commit, login) = ("git commit -m 'x'", "login --profile globex-main");
+    assert_eq!(first(&[], &[]).as_deref(), Some(commit), "default");
+    assert_eq!(
+        first(&["--w-boundary", "0"], &[]).as_deref(),
+        Some(login),
+        "flag"
+    );
+    assert_eq!(
+        first(&[], &[("KOTOROLOR_W_BOUNDARY", "0")]).as_deref(),
+        Some(login),
+        "env"
+    );
 }
 
 /// Bug caught: an env var silently beats an explicit flag.

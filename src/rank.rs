@@ -3,11 +3,13 @@
 //!
 //! ```text
 //! score = fuzzy + w_dir * proximity + w_recency * recency + w_freq * frequency
+//!               + w_boundary * boundary
 //!
 //! fuzzy      0..1  query score / score of the query matching itself, 0 for an empty query
 //! proximity  0..1  1 / (1 + steps_up), Dir mode only, 0 when the command's dir is unknown
 //! recency    0..1  0.5 ^ (age / 7 days), 0 for imported commands without a timestamp
 //! frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
+//! boundary   0..1  share of the query's atoms that start a word of the command
 //! ```
 //!
 //! Fuzzy has no weight: the other weights are relative to it.
@@ -68,13 +70,13 @@ pub enum Scope {
 /// Every field is a flag and an env var, so the ranking can be tuned live.
 #[derive(Debug, Clone, Copy, PartialEq, clap::Args)]
 pub struct Params {
-    #[arg(long, env = "KOTOROLOR_MODE", value_enum, default_value_t = Mode::Dir)]
+    #[arg(long, env = "KOTOROLOR_MODE", value_enum, default_value_t = Params::default().mode)]
     pub mode: Mode,
     /// Weight of directory proximity (Dir mode only)
     #[arg(
         long,
         env = "KOTOROLOR_W_DIR",
-        default_value_t = 0.5,
+        default_value_t = Params::default().w_dir,
         allow_negative_numbers = true
     )]
     pub w_dir: f64,
@@ -82,7 +84,7 @@ pub struct Params {
     #[arg(
         long,
         env = "KOTOROLOR_W_RECENCY",
-        default_value_t = 0.3,
+        default_value_t = Params::default().w_recency,
         allow_negative_numbers = true
     )]
     pub w_recency: f64,
@@ -90,13 +92,37 @@ pub struct Params {
     #[arg(
         long,
         env = "KOTOROLOR_W_FREQ",
-        default_value_t = 0.1,
+        default_value_t = Params::default().w_freq,
         allow_negative_numbers = true
     )]
     pub w_freq: f64,
+    /// Weight of a query atom that starts a word of the command ("-m" in "git commit -m", not
+    /// in "globex-main")
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_BOUNDARY",
+        default_value_t = Params::default().w_boundary,
+        allow_negative_numbers = true
+    )]
+    pub w_boundary: f64,
     /// Typos the fuzzy match tolerates per query word
-    #[arg(long, env = "KOTOROLOR_MAX_TYPOS", default_value_t = 0)]
+    #[arg(long, env = "KOTOROLOR_MAX_TYPOS", default_value_t = Params::default().max_typos)]
     pub max_typos: u16,
+}
+
+/// The values a flag takes when neither the flag nor its env var is set. Tests build from
+/// these, so a user's exported KOTOROLOR_* variables cannot change them.
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            mode: Mode::Dir,
+            w_dir: 0.5,
+            w_recency: 0.3,
+            w_freq: 0.1,
+            w_boundary: 0.15,
+            max_typos: 0,
+        }
+    }
 }
 
 /// All records of one command text (ignoring whitespace at its ends), folded into one row.
@@ -215,6 +241,61 @@ fn fuzzy_ceiling(patterns: &[Pattern], config: &Config) -> f64 {
         .sum()
 }
 
+/// Share of the positive atoms that start a word of `cmd`, 0 with no atoms. A word starts at
+/// the beginning of the text or after whitespace (a newline counts).
+///
+/// frizbee cannot tell these apart. Its delimiter bonus goes to the first letter after a
+/// delimiter, so "-m" scores 36 of 56 in "git commit -m" and in "granted sso login
+/// --profile globex-main" alike, and frequency alone decided between them. It also reports
+/// where a gapped match starts only as an end column, so the check is ours: the atom's own
+/// text begins a word. An atom that matches only with gaps never counts.
+///
+/// shortcut: letters outside ASCII match by exact case, and only ASCII whitespace ends a
+/// word. Fold both properly if a non-English history needs it.
+fn boundary(atoms: &[Atom], cmd: &str) -> f64 {
+    if atoms.is_empty() {
+        return 0.0;
+    }
+    let starts = atoms.iter().filter(|a| a.starts_a_word_of(cmd)).count();
+    starts as f64 / atoms.len() as f64
+}
+
+/// A positive query atom, for the boundary check.
+struct Atom<'p> {
+    text: &'p [u8],
+    /// Smart case, as the matcher does: an uppercase letter in the atom makes it exact.
+    exact_case: bool,
+}
+
+impl<'p> Atom<'p> {
+    fn all(patterns: &'p [Pattern]) -> Vec<Atom<'p>> {
+        patterns
+            .iter()
+            .filter(|p| !p.negated)
+            .map(|p| Atom {
+                text: p.needle.as_bytes(),
+                exact_case: p.needle.chars().any(char::is_uppercase),
+            })
+            .collect()
+    }
+
+    fn starts_a_word_of(&self, cmd: &str) -> bool {
+        let bytes = cmd.as_bytes();
+        let n = self.text.len();
+        let mut word_start = true;
+        for (i, b) in bytes.iter().enumerate() {
+            if word_start && i + n <= bytes.len() {
+                let head = &bytes[i..i + n];
+                if head == self.text || (!self.exact_case && head.eq_ignore_ascii_case(self.text)) {
+                    return true;
+                }
+            }
+            word_start = b.is_ascii_whitespace();
+        }
+        false
+    }
+}
+
 /// Fold, then rank once. A picker folds once and calls `rank_folded` per keystroke.
 pub fn rank<'a>(
     records: &[Record<'a>],
@@ -243,6 +324,11 @@ pub fn rank_folded<'a>(
         .max_typos(Some(params.max_typos))
         .sort(SortStrategy::Unsorted);
     let ceiling = fuzzy_ceiling(&patterns, &config);
+    let atoms = if params.w_boundary == 0.0 {
+        Vec::new()
+    } else {
+        Atom::all(&patterns)
+    };
     // With no atoms the matcher passes every candidate through with score 0.
     let haystacks: Vec<&str> = cands.iter().map(|c| c.cmd).collect();
     let hits = Matcher::from_patterns(&patterns, &config).match_list(&haystacks);
@@ -259,7 +345,8 @@ pub fn rank_folded<'a>(
             let score = fuzzy
                 + params.w_dir * proximity(params.mode, cand.up)
                 + params.w_recency * recency(cand.last_ts, now)
-                + params.w_freq * frequency(cand.count);
+                + params.w_freq * frequency(cand.count)
+                + params.w_boundary * boundary(&atoms, cand.cmd);
             Ranked {
                 cand: cand.clone(),
                 score,
@@ -292,6 +379,7 @@ mod tests {
             w_dir,
             w_recency,
             w_freq,
+            w_boundary: 0.0,
             max_typos: 0,
         }
     }
@@ -533,6 +621,72 @@ mod tests {
             rank_folded(&dir_fold, "plan", &global, NOW),
             rank(&records, CWD, "plan", &global, NOW)
         );
+    }
+
+    /// Bug caught, from a real history: "-m" scores the same in "git commit -m" and in
+    /// "...globex-main" (frizbee's delimiter bonus ignores the space before the dash), so
+    /// with every run imported and untimed, run counts alone put the commit sixth.
+    #[test]
+    fn a_query_at_a_word_start_beats_the_same_text_inside_a_word() {
+        let decoys = [
+            ("granted sso login --profile globex-main", 53),
+            ("authelia-mcp serve --port 9000", 40),
+            ("kubectl config use-context globex-main", 30),
+            ("aws sso login --profile globex-main-prod", 20),
+            ("ssh jump-main", 10),
+        ];
+        let mut records = Vec::new();
+        for (cmd, runs) in decoys {
+            records.extend((0..runs).map(|_| rec(0, "", cmd)));
+        }
+        records.extend((0..3).map(|_| rec(0, "", "git commit -m 'wip'")));
+        let global = Params {
+            mode: Mode::Global,
+            ..Params::default()
+        };
+        let commit_at = |p: &Params| {
+            let ranked = rank(&records, CWD, "-m", p, NOW);
+            order(&ranked)
+                .iter()
+                .position(|c| c.starts_with("git commit"))
+        };
+        let off = Params {
+            w_boundary: 0.0,
+            ..global
+        };
+        assert_eq!(commit_at(&off), Some(5), "frequency alone: last of six");
+        assert_eq!(commit_at(&global), Some(0));
+    }
+
+    /// Bug caught: the check counts text inside a word, ignores smart case, counts a negated
+    /// atom, treats only a space (not a tab or newline) as a word break, or reads past the
+    /// end of a short command.
+    #[test]
+    fn boundary_is_the_share_of_atoms_that_start_a_word() {
+        let share = |query: &str, cmd: &str| {
+            let patterns = Pattern::parse_query(query);
+            boundary(&Atom::all(&patterns), cmd)
+        };
+        for (query, cmd, want) in [
+            ("-m", "git commit -m 'x'", 1.0),
+            ("-m", "-m start", 1.0),
+            ("-m", "globex-main", 0.0),
+            ("-m", "cat <<EOF\n-m", 1.0),
+            ("-m", "a\t-m", 1.0),
+            ("git -m", "git commit -m", 1.0),
+            ("git -m", "git commit-m", 0.5),
+            ("git -m", "xgit commit-m", 0.0),
+            ("-m !x", "a -m b", 1.0),
+            ("!x", "a", 0.0),
+            ("", "a", 0.0),
+            ("foo", "Foo bar", 1.0),
+            ("Foo", "foo bar", 0.0),
+            ("long", "lo", 0.0),
+            ("日本", "x 日", 0.0),
+            ("é", "x éa", 1.0),
+        ] {
+            assert_eq!(share(query, cmd), want, "{query:?} in {cmd:?}");
+        }
     }
 
     /// Bug caught: a better fuzzy match must outrank a worse one when nothing else differs.
