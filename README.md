@@ -247,3 +247,16 @@ just         # the other recipes
 The shell and widget tests drive real bash in a pty. The picker tests run the real binary in
 a pty the way bash's `$(...)` runs it (stdout is a pipe), and read the screen back through a
 terminal emulator (vt100). They wait for the picker's own redraw, not for fixed sleeps.
+
+### Release
+
+From the laptop, no CI. Bump `version` in `Cargo.toml`, commit, push, then:
+
+```sh
+just release   # builds dist/ and runs gh release create v<version> on HEAD
+```
+
+`just dist` alone builds the archives (binary, README and LICENSE): `kotorolor-v<version>-<target>.tar.gz` and a `.sha256`
+each, for `aarch64` and `x86_64`, `apple-darwin` and `unknown-linux-musl`. The Linux
+binaries are static and link with the `rust-lld` that ships with Rust (`.cargo/config.toml`),
+so no C cross toolchain is needed while no dependency compiles C.

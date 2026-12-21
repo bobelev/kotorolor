@@ -44,3 +44,49 @@ install:
 [group('lint')]
 cccc:
     @cccc --violations --format simple .
+
+# Archives in dist/ as aqua's github_release package expects them: kotorolor-v<version>-<target>
+# .tar.gz, binary, README and LICENSE at the top, a .sha256 next to each. The version is Cargo.toml's.
+# Linux links with rust-lld (.cargo/config.toml), so this needs only rustup. About 4 min cold,
+# mostly LTO.
+[doc("release archives for every target in dist/")]
+[group('release')]
+dist:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="v$(cargo pkgid | sed 's/.*[#@]//')"
+    targets=(aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl)
+    rustup target add "${targets[@]}" >/dev/null 2>&1
+    rm -rf dist
+    mkdir dist
+    for t in "${targets[@]}"; do
+        cargo build --release --locked --target "$t"
+        name="kotorolor-$tag-$t"
+        # COPYFILE_DISABLE keeps macOS tar from adding ._ metadata files.
+        COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "target/$t/release" kotorolor -C "$PWD" README.md LICENSE
+        (cd dist && shasum -a 256 "$name.tar.gz" >"$name.sha256")
+    done
+    ls -l dist
+
+# Bump the version in Cargo.toml, commit and push, then run this. GitHub makes the tag on
+# the pushed HEAD, so a local tag is not needed (git fetch --tags brings it).
+[doc("build dist/ and publish it as GitHub release v<version>")]
+[group('release')]
+release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="v$(cargo pkgid | sed 's/.*[#@]//')"
+    if ! git diff --quiet HEAD; then
+        echo "uncommitted changes: the archives would not match $tag" >&2
+        exit 1
+    fi
+    if ! git merge-base --is-ancestor HEAD origin/main; then
+        echo "HEAD is not in origin/main: push it first, GitHub can only tag a commit it has" >&2
+        exit 1
+    fi
+    if gh release view "$tag" >/dev/null 2>&1; then
+        echo "$tag is already released: bump the version in Cargo.toml" >&2
+        exit 1
+    fi
+    {{ just_executable() }} dist
+    gh release create "$tag" dist/* --target "$(git rev-parse HEAD)" --title "$tag" --generate-notes
