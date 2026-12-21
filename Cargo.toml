@@ -3,6 +3,7 @@ name = "kotorolor"
 version = "0.1.0"
 edition = "2024"
 description = "Instant bash history, ranked by the directory you are in"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
