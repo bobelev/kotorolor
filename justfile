@@ -68,7 +68,33 @@ dist:
     done
     ls -l dist
 
-# Bump the version in Cargo.toml, commit and push, then run this. GitHub makes the tag on
+# Sets the package version in Cargo.toml and Cargo.lock and commits both alone, so
+# `just release` can run right after a push.
+[doc("set the version and commit it: just bump 0.3.0")]
+[group('release')]
+bump version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "want x.y.z, got $version" >&2
+        exit 1
+    fi
+    old="$(cargo pkgid | sed 's/.*[#@]//')"
+    if [[ $old == "$version" ]]; then
+        echo "already $version" >&2
+        exit 1
+    fi
+    if ! git diff --quiet HEAD -- Cargo.toml Cargo.lock; then
+        echo "Cargo.toml or Cargo.lock has uncommitted changes: they would ride along" >&2
+        exit 1
+    fi
+    # The package's version is the only one at the start of a line: dependencies use tables.
+    perl -pi -e 's/^version = "[^"]*"/version = "$ENV{version}"/ if !$done && /^version = / && ($done = 1)' Cargo.toml
+    cargo update --workspace --offline --quiet
+    git commit --quiet -m "chore: release v$version" -- Cargo.toml Cargo.lock
+    echo "$old -> $version, committed. Push, then just release"
+
+# `just bump x.y.z`, push, then run this. GitHub makes the tag on
 # the pushed HEAD, so a local tag is not needed (git fetch --tags brings it).
 [doc("build dist/ and publish it as GitHub release v<version>")]
 [group('release')]

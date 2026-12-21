@@ -250,10 +250,12 @@ terminal emulator (vt100). They wait for the picker's own redraw, not for fixed 
 
 ### Release
 
-From the laptop, no CI. Bump `version` in `Cargo.toml`, commit, push, then:
+From the laptop, no CI:
 
 ```sh
-just release   # builds dist/ and runs gh release create v<version> on HEAD
+just bump 0.3.0   # sets the version in Cargo.toml and Cargo.lock, commits it
+git push
+just release      # builds dist/ and runs gh release create v<version> on HEAD
 ```
 
 `just dist` alone builds the archives (binary, README and LICENSE): `kotorolor-v<version>-<target>.tar.gz` and a `.sha256`
