@@ -129,6 +129,9 @@ impl Run {
             .env_remove("KOTOROLOR_W_DIR")
             .env_remove("KOTOROLOR_W_RECENCY")
             .env_remove("KOTOROLOR_W_FREQ")
+            .env_remove("KOTOROLOR_W_BOUNDARY")
+            .env_remove("KOTOROLOR_W_START")
+            .env_remove("KOTOROLOR_W_IMPORT_RECENCY")
             .env_remove("KOTOROLOR_MAX_TYPOS");
         let p = spawn_command(cmd, Some(10_000)).unwrap();
         Run {
@@ -212,7 +215,7 @@ fn typing_and_enter_in_one_write_take_the_new_querys_top_row() {
 /// with the previous mode's rows. From /w/b the nearest zebra is --other, the newest is
 /// --stripes, and Here drops everything outside /w/b.
 #[test]
-fn ctrl_r_cycles_dir_global_here_and_back_to_dir() {
+fn ctrl_r_cycles_global_dir_here_and_back_to_global() {
     let pick = |ctrl_rs: usize| {
         let mut keys = vec!["zebra"];
         keys.extend(vec!["\x12"; ctrl_rs]);
@@ -226,10 +229,10 @@ fn ctrl_r_cycles_dir_global_here_and_back_to_dir() {
         r.send("\r");
         r.finish().out
     };
-    assert_eq!(pick(0), "zebra --other", "dir");
-    assert_eq!(pick(1), "zebra --stripes", "global");
+    assert_eq!(pick(0), "zebra --stripes", "global");
+    assert_eq!(pick(1), "zebra --other", "dir");
     assert_eq!(pick(2), "zebra --other", "here");
-    assert_eq!(pick(3), "zebra --other", "dir again");
+    assert_eq!(pick(3), "zebra --stripes", "global again");
 }
 
 /// Bug caught: a key does nothing, moves the wrong way, runs off the list, or edits the
@@ -479,8 +482,8 @@ fn the_terminal_cursor_follows_the_text_cursor_in_display_columns() {
         0,
     );
     term.process(&r.seen);
-    // "dir> " is 5 columns, then two wide characters before the cursor.
-    assert_eq!(term.screen().cursor_position(), (0, 9));
+    // "global> " is 8 columns, then two wide characters before the cursor.
+    assert_eq!(term.screen().cursor_position(), (0, 12));
     r.send("\x1b");
     r.finish();
 }

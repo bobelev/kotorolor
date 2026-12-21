@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! score = fuzzy + recency_term + w_dir * proximity + w_freq * frequency
-//!               + w_boundary * boundary
+//!               + w_boundary * boundary + w_start * start
 //!
 //! recency_term = max(w_recency * recency, w_import_recency * import_pos)
 //!
@@ -15,6 +15,8 @@
 //!                  in the order it ran, so position stands in for time. 0 if never imported
 //! frequency  0..1  ln(1 + runs) / ln(1 + 100), capped at 1
 //! boundary   0..1  share of the query's atoms that start a word of the command
+//! start      0 or 1  1 when the first atom begins the command: you type commands from
+//!                  their start, so "gra" means "granted ...", not "... generate"
 //! ```
 //!
 //! Fuzzy has no weight: the other weights are relative to it.
@@ -33,21 +35,21 @@ const FREQUENCY_SATURATION: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum Mode {
-    /// Boost commands run in or near the current directory
-    Dir,
     /// No directory signal: fuzzy match, recency and frequency only
     Global,
+    /// Boost commands run in or near the current directory
+    Dir,
     /// Only commands run in the current directory or below
     Here,
 }
 
 impl Mode {
-    /// Dir, Global, Here, Dir...: the order Ctrl+R cycles through in the picker.
+    /// Global, Dir, Here, Global...: the order Ctrl+R cycles through in the picker.
     pub fn next(self) -> Mode {
         match self {
-            Mode::Dir => Mode::Global,
-            Mode::Global => Mode::Here,
-            Mode::Here => Mode::Dir,
+            Mode::Global => Mode::Dir,
+            Mode::Dir => Mode::Here,
+            Mode::Here => Mode::Global,
         }
     }
 
@@ -120,6 +122,15 @@ pub struct Params {
         allow_negative_numbers = true
     )]
     pub w_boundary: f64,
+    /// Weight of the first query word beginning the command ("gra" in "granted sso login",
+    /// not in "hash generate")
+    #[arg(
+        long,
+        env = "KOTOROLOR_W_START",
+        default_value_t = Params::default().w_start,
+        allow_negative_numbers = true
+    )]
+    pub w_start: f64,
     /// Typos the fuzzy match tolerates per query word
     #[arg(long, env = "KOTOROLOR_MAX_TYPOS", default_value_t = Params::default().max_typos)]
     pub max_typos: u16,
@@ -130,12 +141,14 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Params {
         Params {
-            mode: Mode::Dir,
+            mode: Mode::Global,
             w_dir: 0.5,
             w_recency: 0.3,
             w_freq: 0.1,
             w_import_recency: 0.1,
             w_boundary: 0.15,
+            // Beats directory proximity and recency together in all but the closest cases.
+            w_start: 0.5,
             max_typos: 0,
         }
     }
@@ -309,6 +322,12 @@ fn boundary(atoms: &[Atom], cmd: &str) -> f64 {
     starts as f64 / atoms.len() as f64
 }
 
+/// 1 when the first positive atom begins `cmd` (the fold trimmed its leading blanks), else 0.
+fn start(atoms: &[Atom], cmd: &str) -> f64 {
+    let begins = atoms.first().is_some_and(|a| a.is_at(cmd.as_bytes(), 0));
+    f64::from(u8::from(begins))
+}
+
 /// A positive query atom, for the boundary check.
 struct Atom<'p> {
     text: &'p [u8],
@@ -328,21 +347,32 @@ impl<'p> Atom<'p> {
             .collect()
     }
 
+    /// The atom's text sits at byte `i` of `bytes`.
+    fn is_at(&self, bytes: &[u8], i: usize) -> bool {
+        bytes.get(i..i + self.text.len()).is_some_and(|head| {
+            head == self.text || (!self.exact_case && head.eq_ignore_ascii_case(self.text))
+        })
+    }
+
     fn starts_a_word_of(&self, cmd: &str) -> bool {
         let bytes = cmd.as_bytes();
-        let n = self.text.len();
-        let mut word_start = true;
-        for (i, b) in bytes.iter().enumerate() {
-            if word_start && i + n <= bytes.len() {
-                let head = &bytes[i..i + n];
-                if head == self.text || (!self.exact_case && head.eq_ignore_ascii_case(self.text)) {
-                    return true;
-                }
-            }
-            word_start = b.is_ascii_whitespace();
-        }
-        false
+        (0..bytes.len())
+            .any(|i| (i == 0 || bytes[i - 1].is_ascii_whitespace()) && self.is_at(bytes, i))
     }
+}
+
+fn config(params: &Params) -> Config {
+    Config::default()
+        .max_typos(Some(params.max_typos))
+        .sort(SortStrategy::Unsorted)
+}
+
+/// Byte offsets in `cmd` of the characters the query matches, in no order, for the picker to
+/// highlight. A multibyte character contributes every one of its bytes. Empty for no match.
+pub fn matched_bytes(query: &str, params: &Params, cmd: &str) -> Vec<u32> {
+    Matcher::from_patterns(&Pattern::parse_query(query), &config(params))
+        .match_one_indices(cmd, 0)
+        .map_or_else(Vec::new, |m| m.indices)
 }
 
 /// Fold, then rank once. A picker folds once and calls `rank_folded` per keystroke.
@@ -369,11 +399,9 @@ pub fn rank_folded<'a>(
     let cands = &folded.cands;
 
     let patterns = Pattern::parse_query(query);
-    let config = Config::default()
-        .max_typos(Some(params.max_typos))
-        .sort(SortStrategy::Unsorted);
+    let config = config(params);
     let ceiling = fuzzy_ceiling(&patterns, &config);
-    let atoms = if params.w_boundary == 0.0 {
+    let atoms = if params.w_boundary == 0.0 && params.w_start == 0.0 {
         Vec::new()
     } else {
         Atom::all(&patterns)
@@ -397,7 +425,8 @@ pub fn rank_folded<'a>(
                 + recent
                 + params.w_dir * proximity(params.mode, cand.up)
                 + params.w_freq * frequency(cand.count)
-                + params.w_boundary * boundary(&atoms, cand.cmd);
+                + params.w_boundary * boundary(&atoms, cand.cmd)
+                + params.w_start * start(&atoms, cand.cmd);
             Ranked {
                 cand: cand.clone(),
                 score,
@@ -431,6 +460,7 @@ mod tests {
             w_recency,
             w_freq,
             w_boundary: 0.0,
+            w_start: 0.0,
             w_import_recency: 0.0,
             max_typos: 0,
         }
@@ -704,6 +734,7 @@ mod tests {
         };
         let off = Params {
             w_boundary: 0.0,
+            w_start: 0.0,
             w_import_recency: 0.0,
             ..global
         };
@@ -740,6 +771,68 @@ mod tests {
         ] {
             assert_eq!(share(query, cmd), want, "{query:?} in {cmd:?}");
         }
+    }
+
+    /// Bug caught, from a real history: "gra" put "docker run ... hash generate ..." above
+    /// "granted sso login", because the docker run was newer and ran in this directory.
+    /// What you type is the start of the command.
+    #[test]
+    fn a_query_that_begins_the_command_beats_one_inside_it() {
+        let docker =
+            "docker run --rm authelia/authelia:4.39.20 authelia crypto hash generate pbkdf2";
+        let granted = "granted sso login --sso-start-url https://example.com/start";
+        let records = [
+            rec(NOW - 4 * 86_400, "/home/u/D/x/other", granted),
+            rec(NOW - 86_400, CWD, docker),
+        ];
+        let dir = Params {
+            mode: Mode::Dir,
+            ..Params::default()
+        };
+        let off = Params {
+            w_start: 0.0,
+            ..dir
+        };
+        assert_eq!(order(&rank(&records, CWD, "gra", &off, NOW))[0], docker);
+        assert_eq!(order(&rank(&records, CWD, "gra", &dir, NOW))[0], granted);
+    }
+
+    /// Bug caught: the start check takes a later atom or a negated one, ignores smart case,
+    /// or counts the query anywhere but the first byte.
+    #[test]
+    fn start_is_the_first_positive_atom_at_the_first_byte() {
+        let begins = |query: &str, cmd: &str| {
+            let patterns = Pattern::parse_query(query);
+            start(&Atom::all(&patterns), cmd)
+        };
+        for (query, cmd, want) in [
+            ("gra", "granted -x", 1.0),
+            ("gra", "x granted", 0.0),
+            ("sso gra", "granted sso", 0.0),
+            ("!x gra", "granted", 1.0),
+            ("^gra", "granted", 1.0),
+            ("GRA", "granted", 0.0),
+            ("gra", "Granted", 1.0),
+            ("granted-long", "gran", 0.0),
+            ("", "a", 0.0),
+        ] {
+            assert_eq!(
+                begins(query, cmd),
+                want,
+                "{query:?} at the start of {cmd:?}"
+            );
+        }
+    }
+
+    /// Bug caught: highlight offsets come back as char positions (wrong cell after a wide
+    /// character), or a negated atom lights up text.
+    #[test]
+    fn matched_bytes_are_byte_offsets_of_the_hit() {
+        let mut hits = matched_bytes("gra !zzz", &Params::default(), "日本 granted");
+        hits.sort_unstable();
+        assert_eq!(hits, [7, 8, 9]);
+        assert!(matched_bytes("", &Params::default(), "granted").is_empty());
+        assert!(matched_bytes("qqq", &Params::default(), "granted").is_empty());
     }
 
     /// Bug caught: imported lines all tie at recency 0 so the order they were typed in is

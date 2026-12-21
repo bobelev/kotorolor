@@ -8,12 +8,13 @@ use kotorolor::record::encode;
 use tempfile::TempDir;
 
 const CWD: &str = "/work/proj/mod-a";
-const KNOBS: [&str; 9] = [
+const KNOBS: [&str; 10] = [
     "KOTOROLOR_MODE",
     "KOTOROLOR_W_DIR",
     "KOTOROLOR_W_RECENCY",
     "KOTOROLOR_W_FREQ",
     "KOTOROLOR_W_BOUNDARY",
+    "KOTOROLOR_W_START",
     "KOTOROLOR_W_IMPORT_RECENCY",
     "KOTOROLOR_MAX_TYPOS",
     "KOTOROLOR_DIR",
@@ -82,11 +83,16 @@ fn three_way() -> (TempDir, PathBuf) {
 #[test]
 fn every_knob_changes_the_ranking_by_flag_and_by_env() {
     let (_tmp, dir) = three_way();
-    let first = |args: &[&str], env: &[(&str, &str)]| cmds(&dir, args, env).into_iter().next();
+    // Every case starts from dir mode by env, so a flag (or a later env var) changes it.
+    let first = |args: &[&str], env: &[(&str, &str)]| {
+        let mut all = vec![("KOTOROLOR_MODE", "dir")];
+        all.extend_from_slice(env);
+        cmds(&dir, args, &all).into_iter().next()
+    };
     assert_eq!(
         first(&[], &[]).as_deref(),
         Some("near-old"),
-        "baseline: Dir mode, directory wins"
+        "baseline: dir mode, directory wins"
     );
 
     let cases: [(&[&str], (&str, &str), &str); 5] = [
@@ -145,6 +151,35 @@ fn w_boundary_by_flag_and_env() {
     assert_eq!(
         first(&[], &[("KOTOROLOR_W_BOUNDARY", "0")]).as_deref(),
         Some(login),
+        "env"
+    );
+}
+
+/// Bug caught: the start weight is not wired to its flag or env var. Both contain "gra";
+/// the integration run is newer and more frequent, so only the start bonus lifts granted.
+/// Boundary is off: it also favors granted and would hide the start term.
+#[test]
+fn w_start_by_flag_and_env() {
+    let t = now();
+    let mut records = vec![(t - 60 * 86_400, "/elsewhere", "granted -x")];
+    records.extend((0..30).map(|i| (t - 100 + i, "/elsewhere", "just test-integration")));
+    let (_tmp, dir) = history(&records);
+    let first = |args: &[&str], env: &[(&str, &str)]| {
+        let mut all = vec!["--w-boundary", "0"];
+        all.extend_from_slice(args);
+        all.extend(["--", "gra"]);
+        cmds(&dir, &all, env).into_iter().next()
+    };
+    let (granted, just) = ("granted -x", "just test-integration");
+    assert_eq!(first(&[], &[]).as_deref(), Some(granted), "default");
+    assert_eq!(
+        first(&["--w-start", "0"], &[]).as_deref(),
+        Some(just),
+        "flag"
+    );
+    assert_eq!(
+        first(&[], &[("KOTOROLOR_W_START", "0")]).as_deref(),
+        Some(just),
         "env"
     );
 }

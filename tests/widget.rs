@@ -61,6 +61,8 @@ fn pick_and_run(s: &mut Pty, expect: &str) {
 fn ctrl_r_offers_the_nearest_directory_command_first() {
     let mut s = shell(&[]);
     open(&mut s);
+    // The picker opens in global mode, where far-marker is newest. Ctrl+R switches to dir.
+    type_in_picker(&mut s, "\x12");
     pick_and_run(&mut s, "\r\nnear-marker\r\n");
 }
 
@@ -83,10 +85,10 @@ fn the_cursor_ends_up_after_the_picked_command() {
 #[test]
 fn ctrl_r_starts_from_what_you_already_typed() {
     let mut s = shell(&[]);
-    s.keys("far-m");
+    s.keys("near-m");
     open(&mut s);
-    // Dir mode alone would put near-marker first, so far-marker proves the query was seeded.
-    pick_and_run(&mut s, "\r\nfar-marker\r\n");
+    // Global mode alone would put far-marker first, so near-marker proves the query was seeded.
+    pick_and_run(&mut s, "\r\nnear-marker\r\n");
 }
 
 /// Bug caught: a multi-line command is cut at the newline on its way through the widget.

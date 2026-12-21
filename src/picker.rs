@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::editor::{Edit, LineEditor};
 use crate::item::{self, AGE_WIDTH};
-use crate::rank::{Folded, Params, Ranked, Scope, fold, rank_folded};
+use crate::rank::{Folded, Params, Ranked, Scope, fold, matched_bytes, rank_folded};
 use crate::record::Record;
 
 const DIM: &str = "\x1b[2m";
@@ -170,7 +170,22 @@ impl<'a> Picker<'a> {
     /// columns wide so the selected row's background reaches the edge.
     fn row(&self, r: &Ranked, selected: bool, usable: usize) -> String {
         let (cmd_w, dir_w) = columns(usable);
-        let cmd = fit(r.cand.cmd, cmd_w);
+        // fzf's default dark theme again: hl 108, hl+ 151 on fg+ 254.
+        let hits = matched_bytes(self.query.as_str(), &self.params, r.cand.cmd);
+        let marks = if selected {
+            Marks {
+                at: &hits,
+                on: "\x1b[38;5;151m",
+                off: "\x1b[38;5;254m",
+            }
+        } else {
+            Marks {
+                at: &hits,
+                on: "\x1b[38;5;108m",
+                off: "\x1b[39m",
+            }
+        };
+        let cmd = fit_marked(r.cand.cmd, cmd_w, &marks);
         let meta = match dir_w {
             Some(dir_w) => {
                 let m = item::meta(r, self.now, &self.home, dir_w);
@@ -317,10 +332,24 @@ fn columns(usable: usize) -> (usize, Option<usize>) {
     }
 }
 
+/// Characters to color: their byte offsets in the text, the escape that starts the color and
+/// the one that ends it.
+struct Marks<'m> {
+    at: &'m [u32],
+    on: &'m str,
+    off: &'m str,
+}
+
+const NO_MARKS: Marks<'static> = Marks {
+    at: &[],
+    on: "",
+    off: "",
+};
+
 /// Text cut to `w` display columns, with newline shown as ↵ and other control characters
 /// (ESC, tab, CR) as spaces so a command can never move the cursor or restyle the screen.
-/// Returns the text and its width. A cut ends in …
-fn clip(s: &str, w: usize) -> (String, usize) {
+/// Returns the text and its width. A cut ends in …, never colored.
+fn clip(s: &str, w: usize, marks: &Marks) -> (String, usize) {
     // shortcut: width is per char, so ZWJ emoji sequences and some combining marks are off
     // by a column or two. Worst case is a ragged right edge, not a wrapped row.
     let total: usize = s.chars().map(cell_width).sum();
@@ -329,13 +358,21 @@ fn clip(s: &str, w: usize) -> (String, usize) {
     } else {
         (w.saturating_sub(1), true)
     };
-    let (mut out, mut used) = (String::new(), 0);
-    for c in s.chars() {
+    let (mut out, mut used, mut lit) = (String::new(), 0, false);
+    for (i, c) in s.char_indices() {
         if used + cell_width(c) > budget {
             break;
         }
+        let hit = marks.at.contains(&(i as u32));
+        if hit != lit {
+            out.push_str(if hit { marks.on } else { marks.off });
+            lit = hit;
+        }
         out.push(shown(c));
         used += cell_width(c);
+    }
+    if lit {
+        out.push_str(marks.off);
     }
     if cut && w > 0 {
         out.push('…');
@@ -345,10 +382,14 @@ fn clip(s: &str, w: usize) -> (String, usize) {
 }
 
 /// `clip`, then spaces up to exactly `w` columns.
-fn fit(s: &str, w: usize) -> String {
-    let (mut out, used) = clip(s, w);
+fn fit_marked(s: &str, w: usize, marks: &Marks) -> String {
+    let (mut out, used) = clip(s, w, marks);
     out.extend(std::iter::repeat_n(' ', w.saturating_sub(used)));
     out
+}
+
+fn fit(s: &str, w: usize) -> String {
+    fit_marked(s, w, &NO_MARKS)
 }
 
 #[cfg(test)]
@@ -413,9 +454,9 @@ mod tests {
     }
 
     /// Bug caught: Ctrl+R skips a mode, goes the wrong way, or the cached fold of one mode
-    /// answers for another (Here must drop the far command, Dir must bring it back).
+    /// answers for another (Here must drop the far command, Global must bring it back).
     #[test]
-    fn ctrl_r_cycles_dir_global_here_and_back() {
+    fn ctrl_r_cycles_global_dir_here_and_back() {
         let records = vec![
             Record {
                 ts: NOW - 500,
@@ -441,10 +482,10 @@ mod tests {
         assert_eq!(
             seen,
             [
-                ("dir".to_owned(), vec!["zebra near", "zebra far"]),
                 ("global".to_owned(), vec!["zebra far", "zebra near"]),
-                ("here".to_owned(), vec!["zebra near"]),
                 ("dir".to_owned(), vec!["zebra near", "zebra far"]),
+                ("here".to_owned(), vec!["zebra near"]),
+                ("global".to_owned(), vec!["zebra far", "zebra near"]),
             ]
         );
     }
@@ -593,21 +634,21 @@ mod tests {
     /// text jumps around while the cursor moves inside it.
     #[test]
     fn the_cursor_is_drawn_at_its_display_column_and_stays_in_view() {
-        let prompt = "dir> ".len();
+        let prompt = "global> ".len();
         let mut p = picker(vec![], "/a", "日本語");
         assert_eq!(p.lines(5, 40).1, prompt + 6);
         p.key(KeyEvent::from(KeyCode::Left));
         assert_eq!(p.lines(5, 40).1, prompt + 4, "before the last wide char");
 
-        // 100 columns of query in a 20 column area (prompt 5, usable 19, 14 for the query).
+        // 100 columns of query in a 23 column area (prompt 8, usable 22, 14 for the query).
         let mut p = picker(vec![], "/a", &"abcdefghij".repeat(10));
-        let (lines, col) = p.lines(5, 20);
+        let (lines, col) = p.lines(5, 23);
         assert_eq!(col, prompt + 13, "cursor on the last query column");
         assert!(lines[0].ends_with("ghij"), "the end shows: {:?}", lines[0]);
         for _ in 0..5 {
             p.key(KeyEvent::from(KeyCode::Left));
         }
-        let (lines, col) = p.lines(5, 20);
+        let (lines, col) = p.lines(5, 23);
         assert_eq!(
             col,
             prompt + 8,
@@ -615,7 +656,7 @@ mod tests {
         );
         assert!(lines[0].ends_with("ghij"));
         p.key(ctrl('a'));
-        let (lines, col) = p.lines(5, 20);
+        let (lines, col) = p.lines(5, 23);
         assert_eq!(col, prompt, "Home scrolls back to the start");
         assert!(lines[0].contains("abcdefghijabc"), "{:?}", lines[0]);
     }
@@ -676,7 +717,7 @@ mod tests {
             assert_eq!(UnicodeWidthStr::width(f.as_str()), w, "width {w}: {f:?}");
             assert!(!f.contains(|c: char| c.is_control()));
         }
-        assert_eq!(clip("a\nb", 10).0, "a↵b");
+        assert_eq!(clip("a\nb", 10, &NO_MARKS).0, "a↵b");
     }
 
     /// Bug caught: the directory column pushes a row past the terminal edge at some width, or
@@ -731,6 +772,53 @@ mod tests {
                 assert_eq!(width, cols - 1, "{cols} columns: {line:?}");
             }
         }
+    }
+
+    /// Bug caught: the highlight lands on the wrong cells after a wide character (char vs byte
+    /// offsets), or its color runs on past the match into the rest of the row or past a cut.
+    #[test]
+    fn matched_characters_and_only_they_are_highlighted() {
+        // The text between each color-on escape and the next escape of any kind.
+        let lit = |line: &str, on: &str| -> Vec<String> {
+            line.split(on)
+                .skip(1)
+                .map(|rest| rest.split('\x1b').next().unwrap_or("").to_owned())
+                .collect()
+        };
+        let records = vec![
+            Record {
+                ts: NOW - 5,
+                cwd: "/a",
+                cmd: "日本 granted sso",
+            },
+            Record {
+                ts: NOW - 9,
+                cwd: "/a",
+                cmd: "grab",
+            },
+        ];
+        let mut p = picker(records.clone(), "/a", "gra");
+        let (lines, _) = p.lines(4, 80);
+        let (selected, other) = (&lines[2], &lines[3]);
+        assert_eq!(p.ranked[0].cand.cmd, "grab", "start of line ranks first");
+        assert_eq!(lit(selected, "\x1b[38;5;151m"), ["gra"]);
+        assert_eq!(lit(other, "\x1b[38;5;108m"), ["gra"]);
+        assert!(
+            other.contains("gra\x1b[39mnted"),
+            "the color ends right after the match: {other:?}"
+        );
+
+        // Cut inside the match: "日本 g…" at 7 columns. The color closes before the …
+        let (cut, _) = clip(
+            "日本 granted",
+            7,
+            &Marks {
+                at: &[7, 8, 9],
+                on: "<",
+                off: ">",
+            },
+        );
+        assert_eq!(cut, "日本 <g>…");
     }
 
     /// Bug caught: the selected row or the scroll window ends up off screen.
